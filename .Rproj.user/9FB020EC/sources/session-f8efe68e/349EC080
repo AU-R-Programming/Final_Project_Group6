@@ -1,12 +1,12 @@
 {
-    "id": "EC20ACCE",
-    "path": "~/Documents/PhD Classes/04_Fall_2026/STAT_6210/Final Project/spider/NAMESPACE",
-    "project_path": "NAMESPACE",
-    "type": "r_namespace",
+    "id": "349EC080",
+    "path": "~/Downloads/11_17.R",
+    "project_path": null,
+    "type": "r_source",
     "hash": "0",
     "contents": "",
     "dirty": false,
-    "created": 1796250480968.0,
+    "created": 1796250726462.0,
     "source_on_save": false,
     "relative_order": 2,
     "properties": {
@@ -14,11 +14,11 @@
         "Source": "Source"
     },
     "folds": "",
-    "lastKnownWriteTime": 1796248160,
+    "lastKnownWriteTime": 1796245735,
     "encoding": "UTF-8",
     "collab_server": "",
     "source_window": "",
-    "last_content_update": 1796248160,
+    "last_content_update": 1796245735,
     "read_only": false,
     "read_only_alternatives": []
 }
