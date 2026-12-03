@@ -1,8 +1,9 @@
-source("SPIDER.R"); source("simulate.R")
+source("R/spider_baseline.R"); source("R/simulate.R")
 
 sim <- simulate_spider_data()
 cat("dim X:", dim(sim$X), " length y:", length(sim$y), "\n")
 print(colnames(sim$X))
+print(sim$X)
 
 cat("\nReproducible:", identical(sim, simulate_spider_data()), "\n")
 cat("Different seed differs:", !identical(sim$X, simulate_spider_data(seed = 1)$X), "\n")

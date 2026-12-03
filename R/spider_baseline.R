@@ -6,53 +6,157 @@
 
 
 # -----------------------------------------------------------------------------
-# SECTION 1. Input validation
+# SECTION 1. Input validation and predictor encoding
 # -----------------------------------------------------------------------------
-drop_nonnumeric_predictors <- function(X) {
-  # A non-numeric matrix holds one type only, so every column is non-numeric
-  if (is.matrix(X)) X <- as.data.frame(X, stringsAsFactors = FALSE)
+
+# 1a. Classify each column of X and convert types (before missing-value checks)
+#     numeric            -> kept
+#     logical            -> 0/1 numeric
+#     character          -> numeric if every value is a number, else factor
+#     factor             -> kept as factor (encoded later by model.matrix)
+#     anything else      -> removed
+classify_predictors <- function(X) {
+  if (is.matrix(X)) {
+    X <- as.data.frame(X, stringsAsFactors = FALSE)
+  }
   if (!is.data.frame(X) || ncol(X) < 1L) {
     stop("`X` must be a matrix or data frame with at least one column.",
          call. = FALSE)
   }
 
-  # Unnamed predictors get names X1..Xp, so removed columns can be reported
+  # Unnamed predictors get names X1..Xp (positions remain the identifiers)
   nm <- names(X)
   if (is.null(nm) || any(is.na(nm) | nm == "")) {
     names(X) <- paste0("X", seq_len(ncol(X)))
   }
+  if (anyDuplicated(names(X))) {
+    stop("Column names of `X` must be unique.", call. = FALSE)
+  }
 
-  is_num <- vapply(X, is.numeric, logical(1))
-  removed <- data.frame(
-    predictor         = names(X)[!is_num],
-    original_position = which(!is_num),
-    type              = vapply(X[!is_num], function(col) class(col)[1],
-                               character(1)),
-    row.names = NULL, stringsAsFactors = FALSE
-  )
+  original_position <- seq_len(ncol(X))
+  type <- character(ncol(X))
+  na_strings <- c("", "NA", "NaN", "N/A", "na", "n/a", "NULL", "null", ".")
 
+  for (j in seq_len(ncol(X))) {
+    col <- X[[j]]
+    if (is.logical(col)) {
+      X[[j]] <- as.numeric(col)                          # FALSE = 0, TRUE = 1
+      type[j] <- "logical"
+    } else if (is.factor(col)) {
+      type[j] <- "categorical"
+    } else if (is.character(col)) {
+      vals <- trimws(col)
+      vals[vals %in% na_strings] <- NA
+      num <- suppressWarnings(as.numeric(vals))
+      if (!any(!is.na(vals) & is.na(num))) {
+        X[[j]] <- num                                    # numbers stored as text
+        type[j] <- "numeric (stored as text)"
+      } else {
+        X[[j]] <- factor(vals)                           # genuine categories
+        type[j] <- "categorical"
+      }
+    } else if (is.numeric(col)) {
+      type[j] <- "numeric"
+    } else {
+      type[j] <- paste0("unsupported (", class(col)[1], ")")
+    }
+  }
+
+  unsupported <- startsWith(type, "unsupported")
+  removed <- data.frame(predictor = names(X)[unsupported],
+                        original_position = original_position[unsupported],
+                        reason = type[unsupported],
+                        stringsAsFactors = FALSE)
+  X <- X[, !unsupported, drop = FALSE]
+
+  if (any(type == "logical")) {
+    message("Converted logical column(s) to 0/1 (FALSE = 0, TRUE = 1): ",
+            paste(names(X)[type[!unsupported] == "logical"], collapse = ", "))
+  }
+  if (any(type == "numeric (stored as text)")) {
+    message("Converted numbers stored as text to numeric: ",
+            paste(names(X)[type[!unsupported] == "numeric (stored as text)"],
+                  collapse = ", "))
+  }
+
+  list(X = X, type = type[!unsupported],
+       original_position = original_position[!unsupported],
+       removed = removed)
+}
+
+# 1b. Build the numeric design matrix with model.matrix() (after NA handling)
+#     Each original variable = one SPIDER predictor. A factor with k levels
+#     becomes k - 1 treatment dummies that always enter a model together.
+build_design <- function(X, type, original_position, removed) {
+  is_cat <- vapply(X, is.factor, logical(1))
+
+  # Levels can disappear after rows with NA are dropped
+  for (j in which(is_cat)) X[[j]] <- droplevels(X[[j]])
+
+  # A single-level factor carries no information (and model.matrix rejects it)
+  n_lev <- vapply(X, function(col) if (is.factor(col)) nlevels(col) else NA_integer_,
+                  integer(1))
+  single <- is_cat & n_lev < 2L
+  if (any(single)) {
+    removed <- rbind(removed, data.frame(
+      predictor = names(X)[single], original_position = original_position[single],
+      reason = "categorical with fewer than 2 levels", stringsAsFactors = FALSE))
+    X <- X[, !single, drop = FALSE]
+    type <- type[!single]; original_position <- original_position[!single]
+    is_cat <- is_cat[!single]
+  }
   if (nrow(removed) > 0L) {
-    message("Removed ", nrow(removed), " non-numeric column(s) from `X`: ",
-            paste(sprintf("%s (%s)", removed$predictor, removed$type),
-                  collapse = ", "),
-            ". See $meta$removed_predictors.")
+    message("Removed ", nrow(removed), " column(s) from `X`: ",
+            paste(sprintf("%s (%s)", removed$predictor, removed$reason),
+                  collapse = ", "), ". See $meta$removed_predictors.")
   }
-  if (!any(is_num)) {
-    stop("`X` has no numeric columns left after removing non-numeric ones.",
-         call. = FALSE)
+  if (ncol(X) == 0L) {
+    stop("`X` has no usable predictor columns.", call. = FALSE)
   }
 
-  X <- as.matrix(X[, is_num, drop = FALSE])
-  storage.mode(X) <- "double"
-  list(X = X, removed = removed)
+  # Treatment (dummy) coding; drop the intercept because glm() adds its own
+  mm <- stats::model.matrix(~ ., data = X)
+  assign <- attr(mm, "assign")
+  keep <- assign != 0L
+  mm <- mm[, keep, drop = FALSE]
+  assign <- assign[keep]
+  colnames(mm) <- gsub("`", "", colnames(mm))
+  attributes(mm)[c("assign", "contrasts")] <- NULL
+  rownames(mm) <- NULL
+
+  # var_cols[[k]] = design-matrix columns belonging to predictor k
+  var_cols <- lapply(seq_len(ncol(X)), function(k) which(assign == k))
+  names(var_cols) <- names(X)
+
+  # Code-to-level key for every categorical predictor
+  encodings <- lapply(names(X)[is_cat], function(v) {
+    lev <- levels(X[[v]])
+    data.frame(level = lev,
+               column = c("(reference)", colnames(mm)[var_cols[[v]]]),
+               stringsAsFactors = FALSE)
+  })
+  names(encodings) <- names(X)[is_cat]
+  if (length(encodings) > 0L) {
+    message("Dummy-coded categorical predictor(s): ",
+            paste(sprintf("%s (%d levels, reference = \"%s\")", names(encodings),
+                          vapply(encodings, nrow, integer(1)),
+                          vapply(encodings, function(e) e$level[1], character(1))),
+                  collapse = ", "),
+            ". See $meta$encodings.")
+  }
+
+  variable_info <- data.frame(
+    predictor = names(X), original_position = original_position, type = type,
+    n_columns = lengths(var_cols), row.names = NULL, stringsAsFactors = FALSE)
+
+  list(X = mm, var_cols = var_cols, encodings = encodings,
+       variable_info = variable_info, removed = removed)
 }
 
 validate_spider_inputs <- function(y, X, p_max, q, m, family, criterion,
                                    na_action) {
-  # X: numeric columns are kept; any non-numeric column is removed
-  num <- drop_nonnumeric_predictors(X)
-  X <- num$X
-  p <- ncol(X)
+  cls <- classify_predictors(X)
+  Xdf <- cls$X
 
   # y: one value per row of X
   if (is.factor(y)) y <- as.integer(y == levels(y)[2])
@@ -61,13 +165,14 @@ validate_spider_inputs <- function(y, X, p_max, q, m, family, criterion,
     stop("`y` must be a numeric vector.", call. = FALSE)
   }
   y <- as.vector(y)
-  if (length(y) != nrow(X)) {
+  if (length(y) != nrow(Xdf)) {
     stop(sprintf("`y` has length %d but `X` has %d rows.",
-                 length(y), nrow(X)), call. = FALSE)
+                 length(y), nrow(Xdf)), call. = FALSE)
   }
 
-  # Missing-value policy: "fail" (default) or "complete_cases"
-  incomplete <- is.na(y) | rowSums(is.na(X)) > 0
+  # Missing-value policy: applied BEFORE model.matrix(), which would otherwise
+  # drop incomplete rows silently and misalign y and X
+  incomplete <- is.na(y) | (if (ncol(Xdf)) rowSums(is.na(Xdf)) > 0 else FALSE)
   n_dropped <- 0L
   if (any(incomplete)) {
     if (na_action == "fail") {
@@ -77,9 +182,14 @@ validate_spider_inputs <- function(y, X, p_max, q, m, family, criterion,
     }
     n_dropped <- sum(incomplete)
     y <- y[!incomplete]
-    X <- X[!incomplete, , drop = FALSE]
+    Xdf <- Xdf[!incomplete, , drop = FALSE]
   }
-  if (nrow(X) < 2L) stop("Fewer than 2 complete rows remain.", call. = FALSE)
+  if (length(y) < 2L) stop("Fewer than 2 complete rows remain.", call. = FALSE)
+
+  des <- build_design(Xdf, cls$type, cls$original_position, cls$removed)
+  X <- des$X
+  p <- length(des$var_cols)                     # number of PREDICTORS (variables)
+
   if (any(!is.finite(X)) || any(!is.finite(y))) {
     stop("`y` and `X` must not contain Inf or NaN.", call. = FALSE)
   }
@@ -105,22 +215,26 @@ validate_spider_inputs <- function(y, X, p_max, q, m, family, criterion,
     stop("`criterion` must be a function of a fitted model.", call. = FALSE)
   }
 
-  list(y = y, X = X, n = nrow(X), p = p, p_max = as.integer(p_max),
-       q = q, m = as.integer(m), n_dropped = n_dropped,
-       removed_predictors = num$removed)
+  list(y = y, X = X, var_cols = des$var_cols, n = length(y), p = p,
+       p_max = as.integer(p_max), q = q, m = as.integer(m),
+       n_dropped = n_dropped, encodings = des$encodings,
+       variable_info = des$variable_info, removed_predictors = des$removed)
 }
 
 
 # -----------------------------------------------------------------------------
 # SECTION 2. Fit and score one model; score a whole candidate matrix
 # -----------------------------------------------------------------------------
-score_subset <- function(S, y, X, family, criterion) {
+# S is a set of PREDICTOR indices; var_cols maps each predictor to its
+# design-matrix columns, so a factor's dummies always enter together.
+score_subset <- function(S, y, X, var_cols, family, criterion) {
   fam <- switch(family, gaussian = stats::gaussian(),
                 binomial = stats::binomial())
+  cols <- unlist(var_cols[S], use.names = FALSE)
   issue <- NA_character_
 
   fit <- withCallingHandlers(
-    tryCatch(stats::glm(y ~ X[, S, drop = FALSE], family = fam),
+    tryCatch(stats::glm(y ~ X[, cols, drop = FALSE], family = fam),
              error = function(e) {
                issue <<- paste("fit error:", conditionMessage(e))
                NULL
@@ -146,9 +260,9 @@ score_subset <- function(S, y, X, family, criterion) {
   list(score = as.numeric(score), issue = issue)
 }
 
-score_group <- function(G, d, y, X, family, criterion) {
+score_group <- function(G, d, y, X, var_cols, family, criterion) {
   res <- lapply(seq_len(nrow(G)), function(r) {
-    score_subset(G[r, ], y, X, family, criterion)
+    score_subset(G[r, ], y, X, var_cols, family, criterion)
   })
   scores <- vapply(res, function(z) z$score, numeric(1))
   issues <- vapply(res, function(z) z$issue, character(1))
@@ -232,7 +346,8 @@ spider <- function(y, X, p_max, q = 0.5, m = 100,
   }
 
   v <- validate_spider_inputs(y, X, p_max, q, m, family, criterion, na_action)
-  y <- v$y; X <- v$X; p <- v$p; p_max <- v$p_max; q <- v$q; m <- v$m
+  y <- v$y; X <- v$X; var_cols <- v$var_cols
+  p <- v$p; p_max <- v$p_max; q <- v$q; m <- v$m
 
   # Seed rule: set the seed once at the start; restore the caller's RNG after
   if (!is.null(seed)) {
@@ -262,7 +377,7 @@ spider <- function(y, X, p_max, q = 0.5, m = 100,
 
   # ---- Dimension 1: screening ----------------------------------------------
   G1 <- matrix(seq_len(p), nrow = p, ncol = 1)
-  s1 <- score_group(G1, 1L, y, X, family, criterion)
+  s1 <- score_group(G1, 1L, y, X, var_cols, family, criterion)
   r1 <- retain_models(s1$scores, q, quantile_type, tol)
 
   group[[1]]          <- G1
@@ -289,7 +404,7 @@ spider <- function(y, X, p_max, q = 0.5, m = 100,
       n_candidates[d] <- nrow(children)
       Gd <- cap_candidates(children, m)
 
-      sd <- score_group(Gd, d, y, X, family, criterion)
+      sd <- score_group(Gd, d, y, X, var_cols, family, criterion)
       rd <- retain_models(sd$scores, q, quantile_type, tol)
 
       group[[d]]          <- Gd
@@ -319,7 +434,9 @@ spider <- function(y, X, p_max, q = 0.5, m = 100,
         call            = call,
         n               = v$n,
         p               = p,
-        predictor_names = colnames(X),
+        predictor_names = names(var_cols),
+        design_columns  = colnames(X),
+        var_cols        = var_cols,
         p_max           = p_max,
         q               = q,
         m               = m,
@@ -333,6 +450,8 @@ spider <- function(y, X, p_max, q = 0.5, m = 100,
                                 "N_d > m; caller's RNG state restored on exit"),
         na_action       = na_action,
         n_dropped       = v$n_dropped,
+        variable_info   = v$variable_info,
+        encodings       = v$encodings,
         removed_predictors = v$removed_predictors,
         n_candidates    = n_candidates,
         completed_depth = completed,
@@ -406,4 +525,300 @@ check_spider <- function(x) {
   if (ok) message("All invariants hold for ", x$meta$completed_depth,
                   " completed dimension(s).")
   invisible(ok)
+}
+
+
+# -----------------------------------------------------------------------------
+# SECTION 9. extract_models(): one tidy row per evaluated model
+# -----------------------------------------------------------------------------
+#' Extract every evaluated model as a tidy table
+#'
+#' @param x A `"spider"` object.
+#' @param selected_only If `TRUE`, return only the models retained at their
+#'   dimension.
+#' @return A data frame with one row per model: `dimension`, `row` (its row in
+#'   `x$group[[dimension]]`), `key` (canonical model key: sorted predictor
+#'   positions joined by "-"), `predictors` (names joined by " + "),
+#'   `predictor_set` (list column of integer positions), `criterion`,
+#'   `selected`, `rank` (within its dimension, 1 = best) and `delta`
+#'   (criterion minus the best finite criterion over all dimensions).
+#' @export
+extract_models <- function(x, selected_only = FALSE) {
+  stopifnot(inherits(x, "spider"))
+  nm <- x$meta$predictor_names
+  dims <- seq_len(x$meta$completed_depth)
+
+  out <- do.call(rbind, lapply(dims, function(d) {
+    G <- x$group[[d]]
+    rows <- seq_len(nrow(G))
+    sets <- lapply(rows, function(r) as.integer(G[r, ]))
+    cr <- x$criteria[[d]]
+    data.frame(
+      dimension     = d,
+      row           = rows,
+      key           = vapply(sets, paste, character(1), collapse = "-"),
+      predictors    = vapply(sets, function(S) paste(nm[S], collapse = " + "),
+                             character(1)),
+      predictor_set = I(sets),
+      criterion     = cr,
+      selected      = rows %in% x$selected_group[[d]],
+      rank          = rank(cr, na.last = "keep", ties.method = "min"),
+      stringsAsFactors = FALSE
+    )
+  }))
+
+  out$delta <- out$criterion - min(out$criterion, na.rm = TRUE)
+  if (selected_only) out <- out[out$selected, , drop = FALSE]
+  out <- out[order(out$dimension, out$row), , drop = FALSE]
+  rownames(out) <- NULL
+  out
+}
+
+
+# -----------------------------------------------------------------------------
+# SECTION 10. summary() method and its print method
+# -----------------------------------------------------------------------------
+#' Summarize a SPIDER search
+#'
+#' @param object A `"spider"` object.
+#' @param delta Tolerance for counting near-optimal models: a model is counted
+#'   when its criterion is within `delta` of the best over all dimensions.
+#' @param top Number of best models to list.
+#' @param ... Unused.
+#' @return An object of class `"summary.spider"`.
+#' @export
+summary.spider <- function(object, delta = 2, top = 5, ...) {
+  mt <- object$meta
+  tab <- extract_models(object)
+  dims <- seq_len(mt$completed_depth)
+
+  by_dim <- data.frame(
+    dimension  = dims,
+    candidates = mt$n_candidates[dims],
+    evaluated  = vapply(dims, function(d) sum(tab$dimension == d), integer(1)),
+    failed     = vapply(dims, function(d) sum(tab$dimension == d &
+                                                !is.finite(tab$criterion)), integer(1)),
+    retained   = vapply(dims, function(d) sum(tab$dimension == d & tab$selected),
+                        integer(1)),
+    threshold  = object$thresholds[dims],
+    best       = vapply(dims, function(d) {
+      v <- tab$criterion[tab$dimension == d]
+      if (any(is.finite(v))) min(v, na.rm = TRUE) else NA_real_
+    }, numeric(1)),
+    best_model = vapply(dims, function(d) {
+      s <- tab[tab$dimension == d & is.finite(tab$criterion), ]
+      if (nrow(s)) s$predictors[which.min(s$criterion)] else NA_character_
+    }, character(1)),
+    stringsAsFactors = FALSE
+  )
+
+  fin <- tab[is.finite(tab$criterion), ]
+  top_models <- utils::head(fin[order(fin$criterion),
+                                c("dimension", "predictors", "criterion", "delta",
+                                  "selected")], top)
+  rownames(top_models) <- NULL
+
+  structure(list(
+    settings = mt[c("family", "criterion_label", "q", "m", "p_max",
+                    "quantile_type", "seed", "n", "p")],
+    stop_reason     = mt$stop_reason,
+    completed_depth = mt$completed_depth,
+    screening       = mt$predictor_names[object$id_screening],
+    by_dimension    = by_dim,
+    n_evaluated     = nrow(tab),
+    n_retained      = sum(tab$selected),
+    n_failed        = sum(!is.finite(tab$criterion)),
+    delta           = delta,
+    n_within_delta  = sum(fin$delta <= delta),
+    top_models      = top_models,
+    n_dropped       = mt$n_dropped,
+    removed         = mt$removed_predictors,
+    encodings       = names(mt$encodings)
+  ), class = "summary.spider")
+}
+
+#' @export
+print.summary.spider <- function(x, digits = 2, ...) {
+  s <- x$settings
+  cat("SPIDER model search summary\n")
+  cat(sprintf("  n = %d, p = %d predictors; family = %s, criterion = %s\n",
+              s$n, s$p, s$family, s$criterion_label))
+  cat(sprintf("  q = %g (quantile type %d), m = %d, p_max = %d, seed = %s\n",
+              s$q, s$quantile_type, s$m, s$p_max,
+              if (is.null(s$seed)) "none" else s$seed))
+  cat(sprintf("  Completed depth %d: %s\n", x$completed_depth, x$stop_reason))
+  if (x$n_dropped > 0) cat(sprintf("  %d incomplete row(s) dropped\n", x$n_dropped))
+  if (nrow(x$removed) > 0) {
+    cat("  Removed columns:", paste(x$removed$predictor, collapse = ", "), "\n")
+  }
+  if (length(x$encodings) > 0) {
+    cat("  Dummy-coded predictors:", paste(x$encodings, collapse = ", "), "\n")
+  }
+  cat(sprintf("  Screening pool (%d): %s\n\n", length(x$screening),
+              paste(x$screening, collapse = ", ")))
+
+  bd <- x$by_dimension
+  bd$threshold <- round(bd$threshold, digits)
+  bd$best <- round(bd$best, digits)
+  cat("Models by dimension:\n")
+  print(bd, row.names = FALSE)
+
+  cat(sprintf("\n%d models evaluated, %d retained, %d failed to fit.\n",
+              x$n_evaluated, x$n_retained, x$n_failed))
+  cat(sprintf("%d model(s) within %g of the best criterion.\n\n",
+              x$n_within_delta, x$delta))
+  cat("Best models overall:\n")
+  tm <- x$top_models
+  tm$criterion <- round(tm$criterion, digits)
+  tm$delta <- round(tm$delta, digits)
+  print(tm, row.names = FALSE)
+  invisible(x)
+}
+
+
+# -----------------------------------------------------------------------------
+# SECTION 11. plot() method
+# -----------------------------------------------------------------------------
+#' Plot a SPIDER search
+#'
+#' @param x A `"spider"` object.
+#' @param type `"criteria"` (default): every evaluated model's criterion by
+#'   dimension, retained models highlighted, with each dimension's threshold.
+#'   `"counts"`: evaluated and retained models per dimension.
+#'   `"web"`: a model web of retained models, linking each model to the
+#'   retained models one predictor larger that contain it; for small searches.
+#' @param max_nodes Largest number of models drawn by `type = "web"`.
+#' @param labels For `type = "web"`, label nodes with predictor names
+#'   (`TRUE`) or not. Defaults to `TRUE` when there are at most 25 nodes.
+#' @param main Plot title; a default is chosen per type.
+#' @param ... Passed to the underlying base graphics call.
+#' @return `x`, invisibly.
+#' @export
+plot.spider <- function(x, type = c("criteria", "counts", "web"),
+                        max_nodes = 60, labels = NULL, main = NULL, ...) {
+  type <- match.arg(type)
+  tab  <- extract_models(x)
+  dims <- seq_len(x$meta$completed_depth)
+
+  # One accent for retained models, a quiet grey for the rest
+  col_sel  <- "#257de0"
+  col_rest <- "#9a9a9a"
+  col_text <- "#191919"
+  col_soft <- "#666666"
+  col_grid <- "#e6e6e6"
+
+  op <- graphics::par(no.readonly = TRUE)
+  on.exit(graphics::par(op))
+  graphics::par(mar = c(4.5, 4.5, 3, 1), col.axis = col_soft, col.lab = col_soft,
+                col.main = col_text, fg = col_soft, las = 1)
+
+  if (type == "criteria") {
+    fin <- tab[is.finite(tab$criterion), ]
+    yl  <- range(fin$criterion)
+    graphics::plot(NA, xlim = c(0.5, max(dims) + 0.5), ylim = yl, axes = FALSE,
+                   xlab = "Model dimension d", ylab = x$meta$criterion_label,
+                   main = if (is.null(main)) "Criterion by model dimension" else main, ...)
+    graphics::abline(h = pretty(yl), col = col_grid)
+    # Deterministic horizontal spread within each dimension (no RNG use)
+    fin$xpos <- fin$dimension
+    for (d in unique(fin$dimension)) {
+      i <- which(fin$dimension == d)
+      if (length(i) > 1) fin$xpos[i] <- d + seq(-0.2, 0.2, length.out = length(i))
+    }
+    ord <- order(fin$selected)                      # retained drawn on top
+    graphics::points(fin$xpos[ord], fin$criterion[ord], pch = 16,
+                     cex = 0.8, col = ifelse(fin$selected[ord], col_sel,
+                                             grDevices::adjustcolor(col_rest, 0.6)))
+    graphics::segments(dims - 0.32, x$thresholds[dims], dims + 0.32,
+                       x$thresholds[dims], lwd = 2, col = col_text)
+    best <- fin[which.min(fin$criterion), ]
+    graphics::points(best$xpos, best$criterion, pch = 21, cex = 1.8,
+                     lwd = 2, col = col_text)
+    graphics::axis(1, at = dims, tick = FALSE)
+    graphics::axis(2, at = pretty(yl), tick = FALSE)
+    graphics::legend("topright", bty = "n", cex = 0.85, text.col = col_text,
+                     pch = c(16, 16, NA, 21), lty = c(NA, NA, 1, NA),
+                     lwd = c(NA, NA, 2, 2), pt.cex = c(1, 1, NA, 1.5),
+                     col = c(col_sel, col_rest, col_text, col_text),
+                     legend = c("retained", "evaluated, not retained",
+                                "retention threshold", "best overall"))
+
+  } else if (type == "counts") {
+    ev  <- vapply(dims, function(d) sum(tab$dimension == d), integer(1))
+    ret <- vapply(dims, function(d) sum(tab$dimension == d & tab$selected), integer(1))
+    yl  <- c(0, max(ev) * 1.12)
+    graphics::plot(NA, xlim = c(0.5, max(dims) + 0.5), ylim = yl, axes = FALSE,
+                   xlab = "Model dimension d", ylab = "Number of models",
+                   main = if (is.null(main)) "Models evaluated and retained" else main, ...)
+    graphics::abline(h = pretty(yl), col = col_grid)
+    w <- 0.34
+    graphics::rect(dims - w, 0, dims - 0.02, ev, col = col_rest, border = NA)
+    graphics::rect(dims + 0.02, 0, dims + w, ret, col = col_sel, border = NA)
+    graphics::text(dims - w / 2 - 0.01, ev, ev, pos = 3, cex = 0.8, col = col_text)
+    graphics::text(dims + w / 2 + 0.01, ret, ret, pos = 3, cex = 0.8, col = col_text)
+    graphics::axis(1, at = dims, tick = FALSE)
+    graphics::axis(2, at = pretty(yl), tick = FALSE)
+    graphics::legend("topright", bty = "n", cex = 0.85, text.col = col_text,
+                     fill = c(col_rest, col_sel), border = NA,
+                     legend = c("evaluated", "retained"))
+
+  } else {
+    nodes <- tab[tab$selected & is.finite(tab$criterion), ]
+    if (nrow(nodes) > max_nodes) {
+      stop(sprintf(paste0("The model web has %d retained models, more than ",
+                          "max_nodes = %d. Use a smaller search (lower q, m or ",
+                          "p_max) or raise max_nodes."), nrow(nodes), max_nodes),
+           call. = FALSE)
+    }
+    if (is.null(labels)) labels <- nrow(nodes) <= 25
+
+    # Vertical position: rank by criterion within each dimension (best on top)
+    nodes$ypos <- NA_real_
+    for (d in unique(nodes$dimension)) {
+      i <- which(nodes$dimension == d)
+      k <- length(i)
+      nodes$ypos[i[order(nodes$criterion[i])]] <- if (k == 1) 0.5 else
+        seq(1, 0, length.out = k)
+    }
+
+    # Edges: parent at d-1 is contained in child at d
+    edges <- do.call(rbind, lapply(which(nodes$dimension > 1), function(ci) {
+      child <- nodes$predictor_set[[ci]]
+      par_i <- which(nodes$dimension == nodes$dimension[ci] - 1)
+      hits <- par_i[vapply(par_i, function(pi)
+        all(nodes$predictor_set[[pi]] %in% child), logical(1))]
+      if (length(hits)) cbind(from = hits, to = ci) else NULL
+    }))
+
+    graphics::plot(NA, xlim = c(0.6, max(nodes$dimension) + 0.4 + 0.5 * labels),
+                   ylim = c(-0.08, 1.08), axes = FALSE, xlab = "Model dimension d",
+                   ylab = "", main = if (is.null(main))
+                     "Model web: retained models and their parents" else main, ...)
+    if (!is.null(edges)) {
+      graphics::segments(nodes$dimension[edges[, "from"]], nodes$ypos[edges[, "from"]],
+                         nodes$dimension[edges[, "to"]], nodes$ypos[edges[, "to"]],
+                         col = grDevices::adjustcolor(col_rest, 0.7), lwd = 1)
+    }
+    best <- which.min(nodes$criterion)
+    graphics::points(nodes$dimension, nodes$ypos, pch = 21, cex = 1.6, lwd = 1.5,
+                     col = "white", bg = col_sel)
+    graphics::points(nodes$dimension[best], nodes$ypos[best], pch = 21, cex = 2.4,
+                     lwd = 2, col = col_text)
+    if (labels) {
+      # White backing so edges passing behind a label do not cross its text
+      cex_l <- 0.62
+      gap <- graphics::strwidth("m", cex = cex_l)
+      w <- graphics::strwidth(nodes$predictors, cex = cex_l)
+      h <- graphics::strheight("Mg", cex = cex_l)
+      x0 <- nodes$dimension + 1.4 * gap
+      graphics::rect(x0 - 0.3 * gap, nodes$ypos - 0.75 * h, x0 + w + 0.3 * gap,
+                     nodes$ypos + 0.75 * h, col = "white", border = NA, xpd = TRUE)
+      graphics::text(x0, nodes$ypos, nodes$predictors, adj = c(0, 0.5),
+                     cex = cex_l, col = col_text, xpd = TRUE)
+    }
+    graphics::axis(1, at = sort(unique(nodes$dimension)), tick = FALSE)
+    graphics::mtext("Within each dimension, better criterion is higher; circled = best overall",
+                    side = 3, line = 0.2, cex = 0.75, col = col_soft)
+  }
+  invisible(x)
 }
