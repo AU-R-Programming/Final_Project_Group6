@@ -9,8 +9,9 @@ library(ISLR2)
 data("College")
 
 # College
-X <- as.matrix(College[, names(College) != "Outstate"])
-y <- College$Outstate
+response <- "Outstate"
+X <- College[, names(College) != response]
+y <- College[[response]]
 
 cat("=== main run ===\n")
 fit <- spider(y, X, p_max = 5, q = 0.5, m = 20, seed = 1)

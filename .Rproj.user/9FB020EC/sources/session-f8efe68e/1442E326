@@ -1,0 +1,28 @@
+{
+    "id": "1442E326",
+    "path": null,
+    "project_path": null,
+    "type": "object_explorer",
+    "hash": "0",
+    "contents": "",
+    "dirty": false,
+    "created": 1796252455645.0,
+    "source_on_save": false,
+    "relative_order": 10,
+    "properties": {
+        "id": "20b0f0e31ae84a328e965f3ef92e0c33",
+        "name": "fit",
+        "title": "fit",
+        "language": "R",
+        "source_window_id": "",
+        "Source": "Source"
+    },
+    "folds": "",
+    "lastKnownWriteTime": 0,
+    "encoding": "",
+    "collab_server": "",
+    "source_window": "",
+    "last_content_update": 1796252455645,
+    "read_only": false,
+    "read_only_alternatives": []
+}

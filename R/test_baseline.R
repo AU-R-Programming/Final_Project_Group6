@@ -1,7 +1,17 @@
-source("SPIDER.R")
+source("R/spider_baseline.R")
 
+# mtcars
 X <- as.matrix(mtcars[, names(mtcars) != "mpg"])
 y <- mtcars$mpg
+
+
+library(ISLR2)
+data("College")
+
+# College
+response <- "Outstate"
+X <- College[, names(College) != response]
+y <- College[[response]]
 
 cat("=== main run ===\n")
 fit <- spider(y, X, p_max = 5, q = 0.5, m = 20, seed = 1)
