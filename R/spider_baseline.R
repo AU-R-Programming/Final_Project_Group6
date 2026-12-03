@@ -8,75 +8,50 @@
 # -----------------------------------------------------------------------------
 # SECTION 1. Input validation
 # -----------------------------------------------------------------------------
-encode_predictors <- function(X) {
-  # Matrices hold one type only; turn non-numeric ones into data frames so
-  # every column goes through the same per-column rules below.
-  if (is.matrix(X) && !is.numeric(X)) {
-    X <- as.data.frame(X, stringsAsFactors = FALSE)
-  }
-  if (is.matrix(X)) X <- as.data.frame(X)
+drop_nonnumeric_predictors <- function(X) {
+  # A non-numeric matrix holds one type only, so every column is non-numeric
+  if (is.matrix(X)) X <- as.data.frame(X, stringsAsFactors = FALSE)
   if (!is.data.frame(X) || ncol(X) < 1L) {
     stop("`X` must be a matrix or data frame with at least one column.",
          call. = FALSE)
   }
 
-  # Unnamed predictors get names X1..Xp (positions remain the identifiers)
+  # Unnamed predictors get names X1..Xp, so removed columns can be reported
   nm <- names(X)
   if (is.null(nm) || any(is.na(nm) | nm == "")) {
     names(X) <- paste0("X", seq_len(ncol(X)))
   }
 
-  type <- vapply(X, function(col) {
-    if (is.logical(col))                         "logical"
-    else if (is.character(col) || is.factor(col)) "categorical"
-    else if (is.numeric(col))                    "numeric"
-    else                                         "unsupported"
-  }, character(1))
+  is_num <- vapply(X, is.numeric, logical(1))
+  removed <- data.frame(
+    predictor         = names(X)[!is_num],
+    original_position = which(!is_num),
+    type              = vapply(X[!is_num], function(col) class(col)[1],
+                               character(1)),
+    row.names = NULL, stringsAsFactors = FALSE
+  )
 
-  if (any(type == "unsupported")) {
-    stop("Unsupported column type(s) in `X`: ",
-         paste(names(X)[type == "unsupported"], collapse = ", "),
-         ". Columns must be numeric, logical, character or factor.",
+  if (nrow(removed) > 0L) {
+    message("Removed ", nrow(removed), " non-numeric column(s) from `X`: ",
+            paste(sprintf("%s (%s)", removed$predictor, removed$type),
+                  collapse = ", "),
+            ". See $meta$removed_predictors.")
+  }
+  if (!any(is_num)) {
+    stop("`X` has no numeric columns left after removing non-numeric ones.",
          call. = FALSE)
   }
 
-  # Logical: FALSE -> 0, TRUE -> 1 (NA stays NA for the missing-value policy)
-  logical_cols <- names(X)[type == "logical"]
-  for (j in logical_cols) X[[j]] <- as.numeric(X[[j]])
-  if (length(logical_cols) > 0L) {
-    message("Converted logical column(s) to 0/1 (FALSE = 0, TRUE = 1): ",
-            paste(logical_cols, collapse = ", "))
-  }
-
-  # Character / factor: factor -> integer codes; keep the code-to-value key
-  categorical_cols <- names(X)[type == "categorical"]
-  encodings <- list()
-  for (j in categorical_cols) {
-    f <- if (is.factor(X[[j]])) droplevels(X[[j]]) else factor(X[[j]])
-    encodings[[j]] <- data.frame(code = seq_along(levels(f)),
-                                 value = levels(f),
-                                 stringsAsFactors = FALSE)
-    X[[j]] <- as.numeric(f)               # NA stays NA
-  }
-  if (length(categorical_cols) > 0L) {
-    message("Encoded character/factor column(s) as integer codes: ",
-            paste(categorical_cols, collapse = ", "),
-            ". See $meta$encodings for the code-to-value key.")
-  }
-
-  conversions <- data.frame(predictor = names(X), original_type = type,
-                            row.names = NULL, stringsAsFactors = FALSE)
-
-  X <- as.matrix(X)
+  X <- as.matrix(X[, is_num, drop = FALSE])
   storage.mode(X) <- "double"
-  list(X = X, encodings = encodings, conversions = conversions)
+  list(X = X, removed = removed)
 }
 
 validate_spider_inputs <- function(y, X, p_max, q, m, family, criterion,
                                    na_action) {
-  # X: numeric, logical, character and factor columns are all accepted
-  enc <- encode_predictors(X)
-  X <- enc$X
+  # X: numeric columns are kept; any non-numeric column is removed
+  num <- drop_nonnumeric_predictors(X)
+  X <- num$X
   p <- ncol(X)
 
   # y: one value per row of X
@@ -132,7 +107,7 @@ validate_spider_inputs <- function(y, X, p_max, q, m, family, criterion,
 
   list(y = y, X = X, n = nrow(X), p = p, p_max = as.integer(p_max),
        q = q, m = as.integer(m), n_dropped = n_dropped,
-       encodings = enc$encodings, conversions = enc$conversions)
+       removed_predictors = num$removed)
 }
 
 
@@ -358,8 +333,7 @@ spider <- function(y, X, p_max, q = 0.5, m = 100,
                                 "N_d > m; caller's RNG state restored on exit"),
         na_action       = na_action,
         n_dropped       = v$n_dropped,
-        encodings       = v$encodings,
-        conversions     = v$conversions,
+        removed_predictors = v$removed_predictors,
         n_candidates    = n_candidates,
         completed_depth = completed,
         stop_reason     = stop_reason,
