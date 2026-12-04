@@ -758,7 +758,7 @@ extract_models <- function(x, selected_only = FALSE) {
     )
   }))
 
-  out$delta_aic <- out$criterion - min(out$criterion, na.rm = TRUE)
+  out$delta <- out$criterion - min(out$criterion, na.rm = TRUE)
   if (selected_only) out <- out[out$selected, , drop = FALSE]
   out <- out[order(out$dimension, out$row), , drop = FALSE]
   rownames(out) <- NULL
