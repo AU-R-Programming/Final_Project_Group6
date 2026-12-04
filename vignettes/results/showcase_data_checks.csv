@@ -1,5 +1,0 @@
-"quantity","value"
-"mean within-block correlation",0.796433340792482
-"mean |correlation| otherwise",0.0438969365282201
-"population R^2 (latent signals)",0.644444444444444
-"training R^2 of oracle lm(y ~ Z)",0.6557505406059

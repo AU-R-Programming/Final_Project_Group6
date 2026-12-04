@@ -108,16 +108,6 @@ Each run of `spider` also runs an invariant check, which verifies the following:
 - criteria[[d]] has one value per row of group[[d]]
 - 
 
-# Simulation Study
-
-The algorithm was tested using a constructed Gaussian simulation with:
-
-- 250 observations
-- 18 predictors, including:
-  - 3 blocks of 4 highly correlated (r >= 0.85) predictors
-  - 6 noise predictors
-- response driven by latent signals represented by the correlated blocks
-
 # Simulation study
 
 ```{r sim-data-function}
@@ -195,19 +185,18 @@ simulate_spider_data <- function(n = 250, n_blocks = 3, block_size = 4,
 }
 ```
 
-```{r sim-run, cache = TRUE, cache.extra = list(if (exists("r_files")) tools::md5sum(r_files), deparse(simulate_spider_data))}
+```{r sim-setup}
 # =============================================================================
-# The whole simulation study runs in this one chunk. It is cached: the first
-# knit takes about 3 minutes, later knits reuse the saved results until this
-# chunk's code or the package code (r_files, from the setup chunk) changes.
-# Every setting below was fixed before any data were generated or any result
-# was seen; the test set is used only for the held-out evaluation.
+# Study design and functions. The next chunk (sim-run) runs the study, or
+# loads its saved results. Every setting below was fixed before any data
+# were generated or any result was seen; the test set is used only for the
+# held-out evaluation.
 # =============================================================================
 
 # spider() and its helpers come from the package code loaded in the setup
 # chunk; stop early with a clear message if they are missing.
 needed <- c("spider", "extract_models", "check_spider")
-missing <- needed[!vapply(needed, exists, logical(1))]
+missing <- needed[!vapply(needed, exists, logical(1), envir = knitr::knit_global())]
 if (length(missing) > 0) {
   stop("Not loaded: ", paste(missing, collapse = ", "), ". The setup chunk must ",
        "load spider_baseline.R (or library() your package) before this section.",
@@ -312,91 +301,124 @@ test_mse <- function(S, dat) {                    # refit on train, score on tes
   mean((dat$test$y - predict(fit, newdata = dat$test$X[, S, drop = FALSE]))^2)
 }
 
-# ---- 4. Showcase dataset under every configuration ---------------------------
-dat <- make_data(design$data_seeds[design$showcase])
-tb  <- dat$truth
-cr  <- cor(dat$train$X)
-same <- outer(tb$block, tb$block, "==") & tb$block[row(cr)] != "noise"
-diag(same) <- FALSE
-dc <- data.frame(
-  quantity = c("mean within-block correlation", "mean |correlation| otherwise",
-               "population R^2", "training R^2 of lm(y ~ Z)"),
-  value = c(mean(cr[same]), mean(abs(cr[!outer(tb$block, tb$block, "==")])),
-            dat$settings$population_R2,
-            summary(lm(dat$train$y ~ dat$train$Z))$r.squared))
+```
 
-showcase <- lapply(seq_len(nrow(configs)), function(i)
-  run_config(dat, configs$q[i], configs$m[i], spider_seed = 1))
-names(showcase) <- configs$label
-ss <- do.call(rbind, lapply(showcase, `[[`, "summary"))
+```{r sim-run}
+# ---- 4-6. Run the study, or load saved results ------------------------------
+# The full study takes about 3 minutes. Its results are saved next to this
+# report in simulation_results.rds. Later knits load that file instead of
+# rerunning, unless the design or any code the study uses has changed (the
+# fingerprint below). To force a fresh run, delete simulation_results.rds.
+run_simulation <- function() {
+  # ---- 4. Showcase dataset under every configuration ---------------------------
+  dat <- make_data(design$data_seeds[design$showcase])
+  tb  <- dat$truth
+  cr  <- cor(dat$train$X)
+  same <- outer(tb$block, tb$block, "==") & tb$block[row(cr)] != "noise"
+  diag(same) <- FALSE
+  dc <- data.frame(
+    quantity = c("mean within-block correlation", "mean |correlation| otherwise",
+                 "population R^2", "training R^2 of lm(y ~ Z)"),
+    value = c(mean(cr[same]), mean(abs(cr[!outer(tb$block, tb$block, "==")])),
+              dat$settings$population_R2,
+              summary(lm(dat$train$y ~ dat$train$Z))$r.squared))
 
-sz <- do.call(rbind, lapply(names(showcase), function(l) {
-  r <- showcase[[l]]; d <- seq_len(design$p_max)
-  data.frame(config = l, d = d,
-    evaluated = vapply(d, function(k) sum(r$all$dimension == k), integer(1)),
-    retained  = vapply(d, function(k) sum(r$all$dimension == k & r$all$selected), integer(1)),
-    rashomon  = vapply(d, function(k) sum(r$rashomon$dimension == k), integer(1)))
-}))
+  showcase <- lapply(seq_len(nrow(configs)), function(i)
+    run_config(dat, configs$q[i], configs$m[i], spider_seed = 1))
+  names(showcase) <- configs$label
+  ss <- do.call(rbind, lapply(showcase, `[[`, "summary"))
 
-broad <- configs$label[which.max(configs$q * configs$m)]
-rbm <- showcase[[broad]]$rashomon
-rbm <- rbm[order(rbm$criterion), ]
-rb <- data.frame(
-  d = rbm$dimension, predictors = rbm$predictors,
-  blocks = vapply(rbm$predictor_set, function(S) paste(block_of(S, tb), collapse = " + "), ""),
-  aic = rbm$criterion, delta = rbm$criterion - min(rbm$criterion))
+  sz <- do.call(rbind, lapply(names(showcase), function(l) {
+    r <- showcase[[l]]; d <- seq_len(design$p_max)
+    data.frame(config = l, d = d,
+      evaluated = vapply(d, function(k) sum(r$all$dimension == k), integer(1)),
+      retained  = vapply(d, function(k) sum(r$all$dimension == k & r$all$selected), integer(1)),
+      rashomon  = vapply(d, function(k) sum(r$rashomon$dimension == k), integer(1)))
+  }))
 
-# ---- 5. Replication over 50 independent datasets ----------------------------
-rep_rows <- list()
-for (r in seq_len(design$n_reps)) {
-  dr <- make_data(design$data_seeds[r])
-  for (i in seq_len(nrow(configs))) {
-    res <- run_config(dr, configs$q[i], configs$m[i], spider_seed = r)
-    bs  <- block_summary(res$rashomon$predictor_set, dr$truth)
-    best_blocks <- block_of(res$all$predictor_set[[which.min(res$all$criterion)]], dr$truth)
-    scr <- dr$truth$block[res$fit$id_screening]
-    rep_rows[[length(rep_rows) + 1L]] <- cbind(
-      rep = r, config = configs$label[i], res$summary[, c(
-        "q", "m", "seconds", "evaluated", "retained", "best_aic", "best_size",
-        "jaccard_retained", "rashomon_n", "jaccard_rashomon")],
-      best_all_blocks = all(as.character(1:3) %in% best_blocks),
-      best_any_noise  = any(best_blocks == "noise"),
-      screen_blocks   = sum(as.character(1:3) %in% scr),
-      screen_noise    = sum(scr == "noise"),
-      bs[, c("all_blocks", "mean_blocks", "any_noise", "redundant_proxy",
-             "distinct_subsets", "distinct_signatures")])
+  broad <- configs$label[which.max(configs$q * configs$m)]
+  rbm <- showcase[[broad]]$rashomon
+  rbm <- rbm[order(rbm$criterion), ]
+  rb <- data.frame(
+    d = rbm$dimension, predictors = rbm$predictors,
+    blocks = vapply(rbm$predictor_set, function(S) paste(block_of(S, tb), collapse = " + "), ""),
+    aic = rbm$criterion, delta = rbm$criterion - min(rbm$criterion))
+
+  # ---- 5. Replication over 50 independent datasets ----------------------------
+  rep_rows <- list()
+  for (r in seq_len(design$n_reps)) {
+    dr <- make_data(design$data_seeds[r])
+    for (i in seq_len(nrow(configs))) {
+      res <- run_config(dr, configs$q[i], configs$m[i], spider_seed = r)
+      bs  <- block_summary(res$rashomon$predictor_set, dr$truth)
+      best_blocks <- block_of(res$all$predictor_set[[which.min(res$all$criterion)]], dr$truth)
+      scr <- dr$truth$block[res$fit$id_screening]
+      rep_rows[[length(rep_rows) + 1L]] <- cbind(
+        rep = r, config = configs$label[i], res$summary[, c(
+          "q", "m", "seconds", "evaluated", "retained", "best_aic", "best_size",
+          "jaccard_retained", "rashomon_n", "jaccard_rashomon")],
+        best_all_blocks = all(as.character(1:3) %in% best_blocks),
+        best_any_noise  = any(best_blocks == "noise"),
+        screen_blocks   = sum(as.character(1:3) %in% scr),
+        screen_noise    = sum(scr == "noise"),
+        bs[, c("all_blocks", "mean_blocks", "any_noise", "redundant_proxy",
+               "distinct_subsets", "distinct_signatures")])
+    }
   }
+  ra <- do.call(rbind, rep_rows)
+
+  agg_cols <- c("seconds", "evaluated", "retained", "best_size", "jaccard_retained",
+                "rashomon_n", "jaccard_rashomon", "best_all_blocks", "best_any_noise",
+                "screen_blocks", "screen_noise", "all_blocks", "mean_blocks",
+                "any_noise", "distinct_subsets", "distinct_signatures")
+  rs <- do.call(rbind, lapply(configs$label, function(l) {
+    s <- ra[ra$config == l, ]
+    data.frame(config = l, q = s$q[1], m = s$m[1],
+               t(vapply(agg_cols, function(v) mean(s[[v]], na.rm = TRUE), numeric(1))),
+               check.names = FALSE)
+  }))
+
+  # ---- 6. Held-out evaluation (showcase dataset, after all choices above) -----
+  oracle_fit <- lm(y ~ ., data = data.frame(y = dat$train$y, dat$train$Z))
+  oracle  <- mean((dat$test$y - predict(oracle_fit, newdata = data.frame(dat$test$Z)))^2)
+  nullmse <- mean((dat$test$y - mean(dat$train$y))^2)
+
+  test_pts <- do.call(rbind, lapply(names(showcase), function(l) {
+    rs_l <- showcase[[l]]$rashomon
+    data.frame(config = l,
+               mse = vapply(rs_l$predictor_set, test_mse, numeric(1), dat = dat),
+               cover3 = vapply(rs_l$predictor_set, function(S)
+                 all(as.character(1:3) %in% block_of(S, tb)), logical(1)))
+  }))
+  tm <- do.call(rbind, lapply(configs$label, function(l) {
+    v <- test_pts$mse[test_pts$config == l]
+    data.frame(config = l, n_models = length(v), min_mse = min(v),
+               median_mse = stats::median(v), max_mse = max(v))
+  }))
+  list(tb = tb, cr = cr, dc = dc, ss = ss, sz = sz, rb = rb, ra = ra, rs = rs,
+       tm = tm, test_pts = test_pts, oracle = oracle, nullmse = nullmse)
 }
-ra <- do.call(rbind, rep_rows)
 
-agg_cols <- c("seconds", "evaluated", "retained", "best_size", "jaccard_retained",
-              "rashomon_n", "jaccard_rashomon", "best_all_blocks", "best_any_noise",
-              "screen_blocks", "screen_noise", "all_blocks", "mean_blocks",
-              "any_noise", "distinct_subsets", "distinct_signatures")
-rs <- do.call(rbind, lapply(configs$label, function(l) {
-  s <- ra[ra$config == l, ]
-  data.frame(config = l, q = s$q[1], m = s$m[1],
-             t(vapply(agg_cols, function(v) mean(s[[v]], na.rm = TRUE), numeric(1))),
-             check.names = FALSE)
-}))
+code_text <- function(fn) c(deparse(formals(fn)), deparse(body(fn)))
+fingerprint <- list(
+  design = design,
+  code = lapply(list(simulate_spider_data, make_data, jaccard_diversity,
+                     block_of, block_summary, run_config, test_mse,
+                     run_simulation, spider, extract_models, check_spider),
+                code_text))
 
-# ---- 6. Held-out evaluation (showcase dataset, after all choices above) -----
-oracle_fit <- lm(y ~ ., data = data.frame(y = dat$train$y, dat$train$Z))
-oracle  <- mean((dat$test$y - predict(oracle_fit, newdata = data.frame(dat$test$Z)))^2)
-nullmse <- mean((dat$test$y - mean(dat$train$y))^2)
-
-test_pts <- do.call(rbind, lapply(names(showcase), function(l) {
-  rs_l <- showcase[[l]]$rashomon
-  data.frame(config = l,
-             mse = vapply(rs_l$predictor_set, test_mse, numeric(1), dat = dat),
-             cover3 = vapply(rs_l$predictor_set, function(S)
-               all(as.character(1:3) %in% block_of(S, tb)), logical(1)))
-}))
-tm <- do.call(rbind, lapply(configs$label, function(l) {
-  v <- test_pts$mse[test_pts$config == l]
-  data.frame(config = l, n_models = length(v), min_mse = min(v),
-             median_mse = stats::median(v), max_mse = max(v))
-}))
+sim_file <- "simulation_results.rds"
+saved <- if (file.exists(sim_file)) readRDS(sim_file) else NULL
+if (!is.null(saved) && identical(saved$fingerprint, fingerprint)) {
+  sim <- saved$results
+  sim_status <- "loaded saved results"
+} else {
+  sim <- run_simulation()
+  saveRDS(list(fingerprint = fingerprint, results = sim), sim_file)
+  sim_status <- "ran the full study"
+}
+message("Simulation section: ", sim_status, " (", sim_file, ")")
+list2env(sim, envir = knitr::knit_global())
 ```
 
 ```{r sim-helpers, include = FALSE}
@@ -436,7 +458,7 @@ SPIDER recovered interchangeable predictor sets when its screening was broad eno
 
 ## Pre-specified design
 
-Every setting was fixed in one `design` list at the top of the `sim-run` chunk, before any data were generated or any result was seen. Nothing was changed after looking at results.
+Every setting was fixed in one `design` list at the top of the `sim-setup` chunk, before any data were generated or any result was seen. Nothing was changed after looking at results.
 
 ```{r sim-design-table}
 knitr::kable(data.frame(
@@ -726,10 +748,6 @@ The pattern is a trade-off between coverage and cost:
 - **Test error is from one dataset.** Block recovery uses all `r n_rep` datasets, but held-out MSE uses the showcase dataset only. Differences of about 0.01 in test MSE should not be read as real.
 - **SPIDER is a heuristic.** These results describe the models SPIDER evaluated. They do not show that every near-optimal model was found.
 
-## Reproducing this section
-
-All of this section's computation happens in the `sim-run` chunk, which is cached. The first knit runs the full study (about 3 minutes); later knits reuse the cached results until that chunk's code, the data generator in `sim-data-function` or the package code changes. To force a fresh run, delete the report's `_cache` folder. Repeated runs give identical results; only the elapsed times change.
-
 # Real Data Analysis (`College` from `ISLR2`)
 
 
@@ -764,7 +782,9 @@ test <- spider(y, X, p_max = 5)
 # Limitations
 
 1. One limitation of this algorithm is its handling of categorical variables in the data. It works very well for datasets that are entirely numeric. However, categorical variables, specifically variables that are not binary (Yes/No, True/False), have lots of categories, or are ordered categories (such as low/medium/high), are not handled well by the utilized one-hot encoding. These variables are flagged as being encoded and should be interpreted cautiously. Due to this limitation, the user has the option to exclude these variables with the `arg` argument. 
-2. 
+2. A second limitation is that it operates off of a single criterion for assessing models (AIC). While that criterion can be changed to a different metric, the algorithm still only examines a single criterion, so it cannot assess across multiple criteria simultaneously to compare retained models.
+3. A third limitation comes from the design of the algorithm itself, particularly the screening stage. By only retaining a subset of predictors to be included in dimensions 2 - `p_max`, it is highly biased towards those predictors. This runs the risk of overfitting, as is seen by the improved performance (based on AIC) of models as the dimensions increase and more predictors are included.
+4. `Spider` is a heuristic, so it only provides the best of the models it tested, not the BEST overall models. It does not, and cannot, test every model and combination of predictors, and is not designed to do so. 
 
 # Division of Labor
 
