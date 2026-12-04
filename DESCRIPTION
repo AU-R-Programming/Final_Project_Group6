@@ -16,3 +16,4 @@ Encoding: UTF-8
 LazyData: true
 Imports: 
     stats
+Config/roxygen2/version: 8.1.2

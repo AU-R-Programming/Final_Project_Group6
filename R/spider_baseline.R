@@ -9,12 +9,20 @@
 # SECTION 1. Input validation and predictor encoding
 # -----------------------------------------------------------------------------
 
-# 1a. Classify each column of X and convert types (before missing-value checks)
-#     numeric            -> kept
-#     logical            -> 0/1 numeric
-#     character          -> numeric if every value is a number, else factor
-#     factor             -> kept as factor (encoded later by model.matrix)
-#     anything else      -> removed
+#' Classify and convert the columns of X
+#'
+#' Step 1a of validation, run before the missing-value policy. Numeric columns
+#' are kept; logical columns become 0/1; character columns become numeric if
+#' every value is a number, otherwise a factor; factors are kept for
+#' `model.matrix()`; any other type is removed and recorded.
+#'
+#' @param X A data frame or matrix of predictors.
+#' @return A list: `X` (data frame of numeric and factor columns), `type`
+#'   (original type of each kept column), `original_position` (each kept
+#'   column's position in the input) and `removed` (data frame of removed
+#'   columns and why).
+#' @keywords internal
+#' @noRd
 classify_predictors <- function(X) {
   if (is.matrix(X)) {
     X <- as.data.frame(X, stringsAsFactors = FALSE)
@@ -84,9 +92,23 @@ classify_predictors <- function(X) {
        removed = removed)
 }
 
-# 1b. Build the numeric design matrix with model.matrix() (after NA handling)
-#     Each original variable = one SPIDER predictor. A factor with k levels
-#     becomes k - 1 treatment dummies that always enter a model together.
+#' Build the numeric design matrix
+#'
+#' Step 1b of validation, run after the missing-value policy. Each original
+#' variable is one SPIDER predictor. A factor with k levels becomes k - 1
+#' treatment-coded dummy columns (via `model.matrix()`) that always enter a
+#' model together. Single-level factors are removed.
+#'
+#' @param X Data frame returned by `classify_predictors()`, rows already
+#'   filtered for missing values.
+#' @param type,original_position,removed Matching components from
+#'   `classify_predictors()`.
+#' @return A list: `X` (numeric design matrix, no intercept), `var_cols`
+#'   (list mapping each predictor to its design-matrix columns), `encodings`
+#'   (level-to-column key for each categorical predictor), `variable_info`
+#'   and `removed`.
+#' @keywords internal
+#' @noRd
 build_design <- function(X, type, original_position, removed) {
   is_cat <- vapply(X, is.factor, logical(1))
 
@@ -153,6 +175,17 @@ build_design <- function(X, type, original_position, removed) {
        variable_info = variable_info, removed = removed)
 }
 
+#' Validate and prepare SPIDER inputs
+#'
+#' Checks every argument of [spider()], applies the missing-value policy and
+#' encodes the predictors. Called once at the start of [spider()].
+#'
+#' @inheritParams spider
+#' @return A list with the cleaned `y`, the design matrix `X`, `var_cols`,
+#'   `n`, `p` (number of predictors), the checked tuning parameters and the
+#'   encoding records stored later in `meta`.
+#' @keywords internal
+#' @noRd
 validate_spider_inputs <- function(y, X, p_max, q, m, family, criterion,
                                    na_action) {
   cls <- classify_predictors(X)
@@ -225,8 +258,23 @@ validate_spider_inputs <- function(y, X, p_max, q, m, family, criterion,
 # -----------------------------------------------------------------------------
 # SECTION 2. Fit and score one model; score a whole candidate matrix
 # -----------------------------------------------------------------------------
-# S is a set of PREDICTOR indices; var_cols maps each predictor to its
-# design-matrix columns, so a factor's dummies always enter together.
+#' Fit and score one candidate model
+#'
+#' Fits `y` on the design-matrix columns of the predictors in `S` and applies
+#' `criterion`. Never throws: a fit error, a warning, a rank-deficient fit or
+#' a nonfinite score returns `NA` with a message, so one bad candidate cannot
+#' stop the search.
+#'
+#' @param S Integer vector of predictor positions (one model).
+#' @param y Numeric response.
+#' @param X Numeric design matrix.
+#' @param var_cols List mapping each predictor to its columns of `X`; a
+#'   factor's dummy columns always enter together.
+#' @param family `"gaussian"` or `"binomial"`.
+#' @param criterion Function of a fitted model returning one number.
+#' @return A list: `score` (numeric or `NA`) and `issue` (character or `NA`).
+#' @keywords internal
+#' @noRd
 score_subset <- function(S, y, X, var_cols, family, criterion) {
   fam <- switch(family, gaussian = stats::gaussian(),
                 binomial = stats::binomial())
@@ -260,6 +308,15 @@ score_subset <- function(S, y, X, var_cols, family, criterion) {
   list(score = as.numeric(score), issue = issue)
 }
 
+#' Score every model in a candidate matrix
+#'
+#' @param G Integer matrix, one model (sorted predictor positions) per row.
+#' @param d Dimension of the models in `G`, recorded in the log.
+#' @inheritParams score_subset
+#' @return A list: `scores` (aligned with the rows of `G`) and `log` (data
+#'   frame of models whose fit or score produced a problem).
+#' @keywords internal
+#' @noRd
 score_group <- function(G, d, y, X, var_cols, family, criterion) {
   res <- lapply(seq_len(nrow(G)), function(r) {
     score_subset(G[r, ], y, X, var_cols, family, criterion)
@@ -278,6 +335,18 @@ score_group <- function(G, d, y, X, var_cols, family, criterion) {
 # -----------------------------------------------------------------------------
 # SECTION 3. Threshold and retention
 # -----------------------------------------------------------------------------
+#' Compute a dimension's threshold and retained rows
+#'
+#' The threshold is the empirical q-quantile of the finite scores; rows at or
+#' below it (within `tol`) are retained. `NA` scores are never retained.
+#'
+#' @param scores Numeric vector of criterion values for one dimension.
+#' @param q Retention fraction.
+#' @param quantile_type Passed to `stats::quantile()` as `type`.
+#' @param tol Numerical tolerance for the comparison with the threshold.
+#' @return A list: `threshold` and `selected` (row indices).
+#' @keywords internal
+#' @noRd
 retain_models <- function(scores, q, quantile_type, tol) {
   finite <- scores[is.finite(scores)]
   if (length(finite) == 0L) {
@@ -293,6 +362,18 @@ retain_models <- function(scores, q, quantile_type, tol) {
 # -----------------------------------------------------------------------------
 # SECTION 4. Grow children, canonicalize, deduplicate
 # -----------------------------------------------------------------------------
+#' Grow candidate models one predictor larger
+#'
+#' Adds each screened predictor not already in a parent to that parent, sorts
+#' each new model, removes duplicate models and orders the result
+#' lexicographically, so the candidate list is canonical before sampling.
+#'
+#' @param parents Integer matrix of retained models at dimension d - 1.
+#' @param id_screening Integer vector of screened predictor positions.
+#' @return Integer matrix of distinct children with d columns (0 rows if no
+#'   child is possible).
+#' @keywords internal
+#' @noRd
 grow_children <- function(parents, id_screening) {
   d_new <- ncol(parents) + 1L
 
@@ -322,6 +403,16 @@ grow_children <- function(parents, id_screening) {
 # -----------------------------------------------------------------------------
 # SECTION 5. Cap at m candidates
 # -----------------------------------------------------------------------------
+#' Cap the number of candidates at m
+#'
+#' Returns all rows when there are at most `m`; otherwise a sample of `m`
+#' rows drawn without replacement, kept in their canonical order.
+#'
+#' @param children Integer matrix of distinct candidate models.
+#' @param m Maximum number of candidates to evaluate.
+#' @return Integer matrix with at most `m` rows.
+#' @keywords internal
+#' @noRd
 cap_candidates <- function(children, m) {
   if (nrow(children) <= m) return(children)
   keep <- sort(sample.int(nrow(children), size = m, replace = FALSE))
@@ -332,6 +423,72 @@ cap_candidates <- function(children, m) {
 # -----------------------------------------------------------------------------
 # SECTION 6. Main function
 # -----------------------------------------------------------------------------
+#' SPIDER dimension-by-dimension model search
+#'
+#' Searches predictor subsets one dimension at a time. Every single-predictor
+#' model is scored and the best fraction `q` are kept; their predictors form
+#' the screening pool. At each later dimension, every retained model is grown
+#' by one screened predictor, duplicate models are removed, at most `m`
+#' candidates are scored, and the best fraction `q` are retained to grow the
+#' next dimension.
+#'
+#' @param y Response vector. For `family = "binomial"`, coded 0/1 (a logical
+#'   or two-level factor is converted).
+#' @param X Data frame or matrix of predictors, one row per observation.
+#'   Numeric columns are used as they are; logical columns become 0/1;
+#'   character and factor columns are dummy-coded, with all of a variable's
+#'   dummies entering and leaving a model together; other column types are
+#'   removed with a message. Pass a data frame rather than `as.matrix()` of
+#'   one, which would turn every column into text.
+#' @param p_max Largest model dimension to search, between 1 and the number
+#'   of usable predictors.
+#' @param q Retention fraction, `0 < q <= 1`: the share of models kept at each
+#'   dimension, and of predictors kept at screening.
+#' @param m Maximum number of distinct candidate models scored at each
+#'   dimension from 2 onward. When there are more, `m` are sampled.
+#' @param family `"gaussian"` (default) or `"binomial"`.
+#' @param criterion Function of a fitted `glm` returning one number, smaller
+#'   is better. Defaults to [stats::AIC()]; [stats::BIC()] or a custom
+#'   function also work.
+#' @param criterion_label Text label for the criterion in printed output.
+#'   Defaults to the expression passed as `criterion`.
+#' @param seed Optional integer seed. When given, sampling is reproducible and
+#'   the caller's random-number state is restored afterwards.
+#' @param quantile_type Quantile algorithm for the retention threshold, passed
+#'   to [stats::quantile()] as `type`. The default, 1, makes the threshold an
+#'   observed score.
+#' @param na_action `"fail"` (default) stops if any row has a missing value;
+#'   `"complete_cases"` drops those rows and records how many.
+#' @param tol Numerical tolerance when comparing a score with its threshold.
+#'
+#' @return An object of class `"spider"`, a list with:
+#' \describe{
+#'   \item{group}{List of length `p_max`; `group[[d]]` is an integer matrix
+#'     of the models evaluated at dimension d, one model per row.}
+#'   \item{criteria}{List of length `p_max`; `criteria[[d]]` holds the score
+#'     of each row of `group[[d]]` (`NA` if the fit failed).}
+#'   \item{selected_group}{List of length `p_max`; row indices of the models
+#'     retained at each dimension.}
+#'   \item{id_screening}{Positions of the predictors kept at screening.}
+#'   \item{thresholds}{Retention threshold at each dimension.}
+#'   \item{model_weights}{`NULL` (reserved for the weighted variant).}
+#'   \item{meta}{Inputs, settings, encoding records, the seed rule, the
+#'     completed depth, the stopping reason and a log of failed fits.}
+#' }
+#' Dimensions not reached are `NULL` in the lists.
+#'
+#' @seealso [extract_models()], [summary.spider()], [plot.spider()],
+#'   [check_spider()]
+#' @examples
+#' fit <- spider(mtcars$mpg, mtcars[, -1], p_max = 3, q = 0.5, m = 20, seed = 1)
+#' fit
+#' summary(fit)
+#'
+#' # A factor predictor enters as one variable with grouped dummies
+#' X <- mtcars[, c("wt", "hp", "cyl")]
+#' X$cyl <- factor(X$cyl)
+#' spider(mtcars$mpg, X, p_max = 2, q = 0.7)
+#' @export
 spider <- function(y, X, p_max, q = 0.5, m = 100,
                    family = c("gaussian", "binomial"),
                    criterion = stats::AIC, criterion_label = NULL,
@@ -467,6 +624,16 @@ spider <- function(y, X, p_max, q = 0.5, m = 100,
 # -----------------------------------------------------------------------------
 # SECTION 7. Print method
 # -----------------------------------------------------------------------------
+#' Print a SPIDER search
+#'
+#' Shows the settings, the screening pool, the completed depth and, for each
+#' dimension, the number of distinct, evaluated and retained models and the
+#' best model.
+#'
+#' @param x A `"spider"` object from [spider()].
+#' @param ... Unused.
+#' @return `x`, invisibly.
+#' @export
 print.spider <- function(x, ...) {
   mt <- x$meta
   cat("SPIDER model search\n")
@@ -494,6 +661,22 @@ print.spider <- function(x, ...) {
 # -----------------------------------------------------------------------------
 # SECTION 8. Invariant checker (Specification Section 6)
 # -----------------------------------------------------------------------------
+#' Check the structural invariants of a SPIDER result
+#'
+#' Tests, for every completed dimension: integer model matrices with the
+#' right number of columns; scores aligned with models; strictly increasing
+#' rows; no duplicate models; valid retained indices; retained scores at or
+#' below the threshold; and a retained parent for every model beyond
+#' dimension 1. Reproducibility with a fixed seed needs two runs and is not
+#' checked here.
+#'
+#' @param x A `"spider"` object from [spider()].
+#' @return `TRUE` if every invariant holds, `FALSE` otherwise (invisibly).
+#'   Each failure is reported with [message()].
+#' @examples
+#' fit <- spider(mtcars$mpg, mtcars[, -1], p_max = 3, seed = 1)
+#' check_spider(fit)
+#' @export
 check_spider <- function(x) {
   tol <- x$meta$tolerance
   ok  <- TRUE
@@ -542,6 +725,14 @@ check_spider <- function(x) {
 #'   `predictor_set` (list column of integer positions), `criterion`,
 #'   `selected`, `rank` (within its dimension, 1 = best) and `delta`
 #'   (criterion minus the best finite criterion over all dimensions).
+#' @seealso [spider()], [summary.spider()]
+#' @examples
+#' fit <- spider(mtcars$mpg, mtcars[, -1], p_max = 3, seed = 1)
+#' models <- extract_models(fit)
+#' head(models[order(models$criterion), c("dimension", "predictors", "criterion")])
+#'
+#' # Models within 2 AIC units of the best
+#' subset(models, delta <= 2, c(dimension, key, predictors, delta))
 #' @export
 extract_models <- function(x, selected_only = FALSE) {
   stopifnot(inherits(x, "spider"))
@@ -567,7 +758,7 @@ extract_models <- function(x, selected_only = FALSE) {
     )
   }))
 
-  out$delta <- out$criterion - min(out$criterion, na.rm = TRUE)
+  out$delta_aic <- out$criterion - min(out$criterion, na.rm = TRUE)
   if (selected_only) out <- out[out$selected, , drop = FALSE]
   out <- out[order(out$dimension, out$row), , drop = FALSE]
   rownames(out) <- NULL
@@ -586,6 +777,10 @@ extract_models <- function(x, selected_only = FALSE) {
 #' @param top Number of best models to list.
 #' @param ... Unused.
 #' @return An object of class `"summary.spider"`.
+#' @seealso [extract_models()]
+#' @examples
+#' fit <- spider(mtcars$mpg, mtcars[, -1], p_max = 3, seed = 1)
+#' summary(fit, delta = 2, top = 3)
 #' @export
 summary.spider <- function(object, delta = 2, top = 5, ...) {
   mt <- object$meta
@@ -637,6 +832,12 @@ summary.spider <- function(object, delta = 2, top = 5, ...) {
   ), class = "summary.spider")
 }
 
+#' Print a SPIDER summary
+#'
+#' @param x A `"summary.spider"` object from [summary.spider()].
+#' @param digits Decimal places for thresholds and criteria.
+#' @param ... Unused.
+#' @return `x`, invisibly.
 #' @export
 print.summary.spider <- function(x, digits = 2, ...) {
   s <- x$settings
@@ -693,6 +894,11 @@ print.summary.spider <- function(x, digits = 2, ...) {
 #' @param main Plot title; a default is chosen per type.
 #' @param ... Passed to the underlying base graphics call.
 #' @return `x`, invisibly.
+#' @examples
+#' fit <- spider(mtcars$mpg, mtcars[, -1], p_max = 4, q = 0.4, m = 20, seed = 1)
+#' plot(fit)
+#' plot(fit, type = "counts")
+#' plot(fit, type = "web")
 #' @export
 plot.spider <- function(x, type = c("criteria", "counts", "web"),
                         max_nodes = 60, labels = NULL, main = NULL, ...) {
