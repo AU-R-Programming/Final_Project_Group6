@@ -3,7 +3,8 @@
 ## Group Members: Sam Norton, Madison Ogle
 
 ## Package Availability
-Package can be found on GitHub<https://github.com/AU-R-Programming/Final_Project_Group6>
+Package can be found on GitHub
+<https://github.com/AU-R-Programming/Final_Project_Group6>
 
 ## Spider Algorithm
 The `spider` algorithm takes a response and set of predictors to develop models of increasing depth (i.e. predictors), retaining only those models which hold up under a specified criterion (e.g. AIC). 
