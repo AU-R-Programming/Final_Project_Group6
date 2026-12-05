@@ -327,3 +327,4 @@ for (g in c(0, 0.5, 1, 2)) {
               g, p[1], sum(p[seq_len(min(5L, length(p)))])))
 }
 ```
+As we can see from the script, as gamma changes, the probability of the top model changes as well. For higher gamma, the higher ranked model is more likely to be included in the Rashomon set and vice versa for lower gamma.
