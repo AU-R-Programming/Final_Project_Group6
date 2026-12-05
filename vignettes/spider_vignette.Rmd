@@ -287,3 +287,43 @@ cat("The Pairwise Jaccard Distance Matrix is,")
 print(round(jaccard_distance, 3))
 ```
 ### 7.9
+After completing this analysis, these results determine that many of the models have very similar fits across sets. Many models meet the tolerance set and result in also very similar RMSE values. Just from this script, the lowest-AIC is not the best method of identifying an ideal model due to many of them falling into the Rashomon set. We required a narrower tolerance and must consider multiple models to describe this phenomena since the best model is not entirely clear.
+
+These results must be taken with consideration due to the specific seed, tolerance, and train/test split set in the script. Each of these parameters can possibly change the results and forbid this process from being generalized on a wider scale for all parameters. The set parameters are key to the calculations, so these results can only speak to the models according to the parameters set in the script.
+
+## 8
+
+### 8.1
+
+A variation on SPIDER, is the Rank-weighted SPIDER. This method ranks the candidate models based on probabilities determined by, $$ w_i \propto \frac{1}{\operatorname{rank}(C_i)^\gamma}$$.
+
+The candidate models have a specific weight that is calculated from the rank and gamma value. Rank orders the candidate models based on a criterion, C. Depending on the gamma value, the weight of the model might be high or low. When gamma is high, the sampling narrows to focus on the models with high rank. This reduces the variety of different models in our Rashomon set, possibly excluding a candidate model that would be a good fit. On the other hand, when gamma is low the variety of different models in the Rashomon set increases. There will be more options of predictor combinations in the set, but this may include models that are not as best suited. The greater variety means the probability approaches equal for all models.
+
+A raw-AIC softmax can cause the probability of a model occurring in the set to be almost 100% due to common predictors in the candidate models. Like in this data set, our different candidate models have common predictors in different combinations. These overlapping predictors lead the raw-AIC to give a weight of almost 100% to the model with the best AIC. Even if their AICs are quite close. So, this leads to the probability distribution basically collapsing into just that one leading model and almost no probability of any other candidate model from occuring in the Rashomon set.
+
+```{r rank weighted spider}
+#define the rank, pool, and seed
+rank_SPIDER = function(candidates, m = 10L, gamma = 1.0, seed = 6210L) {
+  k_pool = length(candidates)
+  if (k_pool <= m) {
+    return(candidates)
+  }
+  #calculate the aics for each candidate
+  aics = vapply(candidates, function(obj) obj$aic, numeric(1))
+  order = order(aics, decreasing = FALSE)
+  ordered_candidates = candidates[order]
+  ranks = seq_len(k_pool)
+  weights = 1 / (ranks^gamma)
+  probability = weights / sum(weights) #calculate the weight and probability
+  set.seed(seed)
+  chosen_idx = sample(seq_len(k_pool), size = m, replace = FALSE, prob = probability)
+  ordered_candidates[sort(chosen_idx)]
+  }
+  pool_candidates = SPIDER_output$retained
+for (g in c(0, 0.5, 1, 2)) {
+  w = 1 / (seq_along(pool_candidates)^g)
+  p = w / sum(w)
+  cat(sprintf("Gamma = %.1f | Top-1 prob = %.4f | Top-5 prob sum = %.4f\n",
+              g, p[1], sum(p[seq_len(min(5L, length(p)))])))
+}
+```
