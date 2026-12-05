@@ -7,7 +7,7 @@
 
 ## AI Chat links
 
-- Sam Norton: 
+- Sam Norton: https://claude.ai/share/195ca8a0-6030-4e94-a9e2-b9b4446d491c
 - Madison Ogle:https://copilot.cloud.microsoft/chat/share/eyJzaGFyZUlkIjoiZTJkMmExOWMtNWJhYi00OTc2LTk5NWMtYmUwNjRjYmUzYmMxIiwiY29udmVyc2F0aW9uSWQiOiIyYWMxNGJmMC1mNTU2LTQzMjEtYjRiMi0zZjk3NGI4MmZlM2IifQ%3D%3D 
 
 ## AI Generated Code 
