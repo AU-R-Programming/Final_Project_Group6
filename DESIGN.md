@@ -57,7 +57,10 @@ After the algorithm is run, several invariants need to be verified, including:
 This is able to be done easily by the user using `check_spider( )`, included in the package, which evaluates 1 - 7. All other invariants are tested in the vignette in the section `Invariants and Testing` 
 
 ### Stopping Behavior
+The function stops if it encounters any of the following:
 
-
-
-## Variant Spider algorithm
+- improper input arguments
+- no singleton argument has a finite score
+- there are no eligible children
+- no models are retained at a dimension
+- it reaches p_max

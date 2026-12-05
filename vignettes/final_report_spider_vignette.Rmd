@@ -1,0 +1,736 @@
+---
+title: "Spider - Group 6 Final Report"
+author: "Sam Norton & Madison Ogle"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output: 
+  rmarkdown::html_vignette:
+    toc: true
+    number_sections: true
+vignette: >
+  %\VignetteIndexEntry{Spider - Group 6 Final Report}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+```{r setup, include=FALSE}
+library(knitr)
+knitr::opts_chunk$set(echo = TRUE)
+library(spider)
+library(ISLR2)
+data("College")
+# Path to the package's R/ folder, relative to THIS .Rmd file's folder:
+#   Rmd in the package root      -> "R"
+#   Rmd in vignettes/ or reports/ -> file.path("..", "R")
+r_dir <- file.path("..", "R")
+
+r_files <- list.files(r_dir, pattern = "[.][Rr]$", full.names = TRUE)
+if (length(r_files) == 0) {
+  stop("No .R files found in '", normalizePath(r_dir, mustWork = FALSE),
+       "'. The report is knitting from '", getwd(), "'. Fix r_dir above.")
+}
+for (f in r_files) source(f, local = knitr::knit_global())
+
+stopifnot(exists("spider"))
+```
+
+# Package Installation
+
+The `spider` package is available at <https://github.com/AU-R-Programming/Final_Project_Group6>.
+
+The package can be installed by:
+
+1. Installing `devtools` if necessary.
+2. Installing the package from GitHub with `devtools::install_github(github_link)`
+
+```{r installation, eval=FALSE}
+# Install `devtools` if necessary
+install.packages("devtools")
+
+# Install package from GitHub
+devtools::install_github(https://github.com/AU-R-Programming/Final_Project_Group6)
+```
+
+# `Spider` Algorithm (baseline)
+
+The `spider` algorithm consists of the following interface:
+
+```{r spider, eval=FALSE}
+spider_object <- spider(
+  y,
+  X,
+  p_max,
+  q,
+  m,
+  family = "gaussian",
+  criterion = stats::AIC,
+  criterion_label,
+  seed,
+  quantile_type = 1L,
+  na_action = "fail",
+  tol
+)
+```
+
+# Example Usage
+
+As an example, consider the `mtcars` dataset. We will use `spider` to produce models to predict `mpg`.
+
+```{r example mtcars}
+# Establish response and predictors
+response <- "mpg"
+X <- as.matrix(mtcars[, c("wt", "cyl", "hp", "disp", "qsec")])
+y <- mtcars[[response]]
+
+# Run spider and store the result
+fit <- spider(y, X, p_max = 3, q = 0.8, m = 20, seed = 1)
+
+# Examine the results
+check_spider(fit)
+print(fit)
+extract_models(fit)
+plot(fit)
+```
+
+# Invariants and Testing
+
+To ensure the algorithm works as specified, each structural invariant was tested in two ways: on a valid SPIDER result, where it must hold, and on a copy deliberately corrupted to break that one invariant, where it must fail. The edge cases that follow test behaviour that the invariants alone do not cover.
+
+## Invariants
+
+```{r inv-helpers, echo = TRUE}
+# Each invariant from check_spider() as its own test of one dimension d.
+# Returning TRUE/FALSE per invariant (rather than one overall answer) shows
+# exactly which invariant a corrupted object breaks.
+invariant_tests <- list(
+  "1" = function(x, d) {
+    G <- x$group[[d]]
+    is.matrix(G) && is.integer(G) && ncol(G) == d
+  },
+  "2" = function(x, d) length(x$criteria[[d]]) == nrow(x$group[[d]]),
+  "3" = function(x, d) {
+    d == 1 || !any(apply(x$group[[d]], 1, function(r) any(diff(r) <= 0)))
+  },
+  "4" = function(x, d) anyDuplicated(x$group[[d]]) == 0,
+  "5" = function(x, d) {
+    sel <- x$selected_group[[d]]
+    all(sel >= 1 & sel <= nrow(x$group[[d]]))
+  },
+  "6" = function(x, d) {
+    sel <- x$selected_group[[d]]
+    cr  <- x$criteria[[d]]
+    sel <- sel[sel >= 1 & sel <= length(cr)]      # judged apart from invariant 5
+    length(sel) == 0 || all(cr[sel] <= x$thresholds[d] + x$meta$tolerance)
+  },
+  "7" = function(x, d) {
+    if (d == 1) return(TRUE)
+    parents <- x$group[[d - 1]][x$selected_group[[d - 1]], , drop = FALSE]
+    pkeys <- apply(parents, 1, paste, collapse = ",")
+    all(apply(x$group[[d]], 1, function(r) {
+      any(vapply(seq_along(r), function(k) paste(r[-k], collapse = ","),
+                 character(1)) %in% pkeys)
+    }))
+  }
+)
+
+# Result of invariant k at every completed dimension; NA if it cannot be evaluated
+check_invariant <- function(x, k) {
+  dims <- seq_len(x$meta$completed_depth)
+  vapply(dims, function(d) {
+    tryCatch(isTRUE(invariant_tests[[as.character(k)]](x, d)),
+             error = function(e) NA)
+  }, logical(1))
+}
+
+# Side-by-side table: invariant k on the valid fit and on a corrupted copy
+compare_invariant <- function(valid, broken, k) {
+  verdict <- function(v) ifelse(is.na(v), "could not evaluate",
+                                ifelse(v, "holds", "FAILS"))
+  knitr::kable(data.frame(
+    Dimension          = seq_len(valid$meta$completed_depth),
+    `Valid fit`        = verdict(check_invariant(valid, k)),
+    `Corrupted copy`   = verdict(check_invariant(broken, k)),
+    check.names = FALSE), align = "c")
+}
+```
+
+All invariant tests use one valid search on `mtcars`, predicting `mpg` from the other ten columns. The settings force the m-cap to sample at dimension 2 and beyond, so sampling is exercised too.
+
+```{r inv-fit, echo = TRUE}
+inv_y <- mtcars$mpg
+inv_X <- mtcars[, names(mtcars) != "mpg"]
+fit_ok <- spider(inv_y, inv_X, p_max = 4, q = 0.6, m = 10, seed = 1)
+fit_ok
+```
+
+```{r inv-all-valid}
+all_valid <- vapply(1:7, function(k) all(check_invariant(fit_ok, k)), logical(1))
+```
+
+On this valid fit, all seven invariants hold at every dimension (`r sum(all_valid)` of 7), and `check_spider(fit_ok)` returns `r isTRUE(suppressMessages(check_spider(fit_ok)))`.
+
+### Each `group[[d]]` has exactly `d` columns
+
+The corrupted copy drops the last column of the dimension-3 model matrix, so its three-predictor models are stored with only two columns.
+
+```{r invariant-1, echo = TRUE}
+fit1 <- fit_ok
+fit1$group[[3]] <- fit1$group[[3]][, 1:2, drop = FALSE]
+compare_invariant(fit_ok, fit1, 1)
+```
+
+### `criteria[[d]]` has one value per row of `group[[d]]`
+
+The corrupted copy deletes one score at dimension 2, so the scores no longer line up with the models.
+
+```{r invariant-2, echo = TRUE}
+fit2 <- fit_ok
+fit2$criteria[[2]] <- fit2$criteria[[2]][-1]
+compare_invariant(fit_ok, fit2, 2)
+```
+
+### Every stored predictor row is strictly increasing
+
+The corrupted copy reverses the order of the first dimension-2 model (printed below). The model is the same set of predictors, but it is no longer in canonical order, so duplicate detection could miss it.
+
+```{r invariant-3, echo = TRUE}
+fit3 <- fit_ok
+fit3$group[[2]][1, ] <- rev(fit3$group[[2]][1, ])
+fit3$group[[2]][1, ]
+compare_invariant(fit_ok, fit3, 3)
+```
+
+### No duplicate models occur within a dimension
+
+The corrupted copy overwrites the second dimension-2 model with the first, so one model is stored twice.
+
+```{r invariant-4, echo = TRUE}
+fit4 <- fit_ok
+fit4$group[[2]][2, ] <- fit4$group[[2]][1, ]
+compare_invariant(fit_ok, fit4, 4)
+```
+
+### `selected_group[[d]]` contains valid row indices
+
+The corrupted copy adds a retained index one past the last row of the dimension-2 matrix.
+
+```{r invariant-5, echo = TRUE}
+fit5 <- fit_ok
+fit5$selected_group[[2]] <- c(fit5$selected_group[[2]], nrow(fit5$group[[2]]) + 1L)
+compare_invariant(fit_ok, fit5, 5)
+```
+
+### Scores of retained models satisfy the recorded threshold
+
+The corrupted copy marks the worst-scoring dimension-2 model as retained, although its score is above that dimension's threshold.
+
+```{r invariant-6, echo = TRUE}
+fit6 <- fit_ok
+worst <- which.max(fit6$criteria[[2]])
+c(score = fit6$criteria[[2]][worst], threshold = fit6$thresholds[2])
+fit6$selected_group[[2]] <- c(fit6$selected_group[[2]], worst)
+compare_invariant(fit_ok, fit6, 6)
+```
+
+### Every model within a dimension `d` has a retained parent in `d-1`
+
+The corrupted copy replaces one dimension-3 model with three predictors that never passed screening. None of its two-predictor subsets was ever evaluated, so it has no retained parent and could not have been grown by SPIDER.
+
+```{r invariant-7, echo = TRUE}
+fit7 <- fit_ok
+unscreened <- setdiff(seq_len(fit7$meta$p), fit7$id_screening)
+fit7$group[[3]][1, ] <- sort(unscreened)[1:3]
+fit7$meta$predictor_names[fit7$group[[3]][1, ]]
+compare_invariant(fit_ok, fit7, 7)
+```
+
+Each corrupted copy is also rejected by the package's own `check_spider()`, which returns `FALSE` for all seven and `TRUE` for the valid fit:
+
+```{r invariant-summary, error=TRUE}
+broken <- list(fit1, fit2, fit3, fit4, fit5, fit6, fit7)
+knitr::kable(data.frame(
+  Object = c("valid fit", paste("corrupted for invariant", 1:7)),
+  `check_spider() result` = c(suppressMessages(check_spider(fit_ok)),
+    vapply(broken, function(b) suppressMessages(check_spider(b)), logical(1))),
+  check.names = FALSE), align = "lc")
+```
+
+## Edge Cases
+
+### Identical seeds reproduce the same evaluated subsets
+
+Running the same search twice with the same seed gives identical evaluated models, scores and retained models.
+
+```{r invariant-8, echo = TRUE}
+fit_again <- spider(inv_y, inv_X, p_max = 4, q = 0.6, m = 10, seed = 1)
+c(group          = identical(fit_ok$group, fit_again$group),
+  criteria       = identical(fit_ok$criteria, fit_again$criteria),
+  selected_group = identical(fit_ok$selected_group, fit_again$selected_group))
+```
+
+### Different seeds affect only steps at which random sampling is required
+
+Sampling only happens in a dimension where the number of distinct candidates (deduplicated) exceeds `m`. Dimension 1 is never sampled, so it is identical for every seed. A different seed changes the sample at the first dimension where the number of distinct candidates > m. Later dimensions, which sample from those affected parent dimensions, are also affected. 
+
+```{r seeds-sampling, echo = TRUE}
+fit_seed99 <- spider(inv_y, inv_X, p_max = 4, q = 0.6, m = 10, seed = 99)
+dims <- seq_len(fit_ok$meta$completed_depth)
+knitr::kable(data.frame(
+  Dimension            = dims,
+  `Distinct candidates` = fit_ok$meta$n_candidates[dims],
+  m                    = fit_ok$meta$m,
+  `Sampled?`           = ifelse(fit_ok$meta$n_candidates[dims] > fit_ok$meta$m, "yes", "no"),
+  `Same models, seed 1 vs 99` = vapply(dims, function(d)
+    identical(fit_ok$group[[d]], fit_seed99$group[[d]]), logical(1)),
+  check.names = FALSE), align = "c")
+```
+
+When `m` is large enough that no dimension is sampled, the seed has no effect at all:
+
+```{r seeds-no-sampling, echo = TRUE}
+no_sample_1  <- spider(inv_y, inv_X, p_max = 4, q = 0.6, m = 1000, seed = 1)
+no_sample_99 <- spider(inv_y, inv_X, p_max = 4, q = 0.6, m = 1000, seed = 99)
+identical(no_sample_1[c("group", "criteria", "selected_group")],
+          no_sample_99[c("group", "criteria", "selected_group")])
+```
+
+### The function handles a single candidate row without dropping matrix dimensions
+
+With three predictors, `q = 1` and `p_max = 3`, dimension 3 has exactly one possible model, `{1, 2, 3}`. It is still stored as a 1 × 3 integer matrix rather than collapsing to a plain vector, and every invariant holds.
+
+```{r single-row, echo = TRUE, message = TRUE}
+fit_single <- spider(inv_y, inv_X[, c("wt", "hp", "cyl")], p_max = 3, q = 1)
+fit_single$group[[3]]
+is.matrix(fit_single$group[[3]])
+dim(fit_single$group[[3]])
+check_spider(fit_single)
+```
+
+### Invalid `p_max`, `q`, `m`, or incompatible `X` and `y` produce informative errors
+
+Each call below is invalid. Every one stops with a message that names the problem, before any model is fitted.
+
+#### `p_max` < 1
+```{r invalid-inputs-p-low, echo = TRUE, error = TRUE}
+spider(inv_y, inv_X, p_max = 0)                # p_max below 1
+```
+
+#### `p_max` > `p`
+```{r invalid-inputs-p-high, echo=TRUE, error=TRUE}
+spider(inv_y, inv_X, p_max = 11)               # p_max above p = 10
+```
+
+#### `p_max` not a whole number
+```{r invalid-inputs-p-not-whole, echo=TRUE, error=TRUE}
+spider(inv_y, inv_X, p_max = 2.5)              # p_max not a whole number
+```
+
+#### `q` too low
+```{r invalid-inputs-q-low, echo=TRUE, error=TRUE}
+spider(inv_y, inv_X, p_max = 3, q = 0)         # q outside (0, 1]
+```
+
+#### `q` too high
+```{r invalid-inputs-q-high, echo=TRUE, error=TRUE}
+spider(inv_y, inv_X, p_max = 3, q = 1.5)       # q outside (0, 1]
+```
+
+#### `m` not positive
+```{r invalid-inputs-m-not-positive, echo=TRUE, error=TRUE}
+spider(inv_y, inv_X, p_max = 3, m = 0)         # m not positive
+```
+
+#### `y` and `X` have different lengths
+```{r invalid-inputs-y-X-diff-lengths, echo=TRUE, error=TRUE}
+spider(inv_y[-1], inv_X, p_max = 3)            # y and X have different lengths
+```
+
+### Tied criterion values follow the documented retention rule
+
+The retention rule keeps every model whose score is at or below the dimension's threshold (within a numerical tolerance), so tied models are kept together, never split. To create an exact tie, `wt_doubled` is `wt` multiplied by 2, which gives an identical fit and therefore an identical AIC. With four predictors and `q = 0.25`, the threshold is the single best score, yet both tied predictors are retained, so 2 of 4 (50%) are kept rather than 25%.
+
+```{r ties, echo = TRUE}
+X_tie <- data.frame(wt = mtcars$wt, wt_doubled = 2 * mtcars$wt,
+                    hp = mtcars$hp, qsec = mtcars$qsec)
+fit_tie <- spider(inv_y, X_tie, p_max = 1, q = 0.25)
+knitr::kable(data.frame(
+  Predictor = fit_tie$meta$predictor_names,
+  AIC       = sprintf("%.6f", fit_tie$criteria[[1]]),
+  Retained  = seq_along(fit_tie$criteria[[1]]) %in% fit_tie$selected_group[[1]]),
+  align = "lcc")
+c(threshold = fit_tie$thresholds[1])
+```
+
+### A failed or nonfinite candidate fit follows a documented policy without corrupting alignment
+
+The documented policy: a candidate whose fit fails, produces a warning, is rank-deficient, or returns a nonfinite score is recorded with an `NA` score, logged in `$meta$warnings`, and never retained. It stays in `group[[d]]`, so every score stays aligned with its model and the search continues.
+
+Here `wt_tripled` is an exact multiple of `wt`, so any model containing both is rank-deficient.
+
+```{r failed-fit, echo = TRUE, message = TRUE}
+X_fail <- data.frame(wt = mtcars$wt, hp = mtcars$hp, cyl = mtcars$cyl,
+                     wt_tripled = 3 * mtcars$wt)
+fit_fail <- spider(inv_y, X_fail, p_max = 2, q = 1, m = 50)
+models <- extract_models(fit_fail)
+knitr::kable(models[models$dimension == 2, c("predictors", "criterion", "selected")],
+             row.names = FALSE, digits = 2)
+fit_fail$meta$warnings
+c(scores = length(fit_fail$criteria[[2]]), models = nrow(fit_fail$group[[2]]))
+check_spider(fit_fail)
+```
+
+A custom criterion that returns a nonfinite value is handled the same way. This one returns `Inf` for any model containing `hp`:
+
+```{r nonfinite, echo = TRUE, message = TRUE}
+inf_for_hp <- function(fit) {
+  predictors <- colnames(fit$model[[2]])   # the columns this model was fitted on
+  if ("hp" %in% predictors) Inf else AIC(fit)
+}
+fit_inf <- spider(inv_y, X_fail[, c("wt", "hp", "cyl")], p_max = 2, q = 1,
+                  criterion = inf_for_hp)
+models_inf <- extract_models(fit_inf)
+knitr::kable(models_inf[, c("dimension", "predictors", "criterion", "selected")],
+             row.names = FALSE, digits = 2)
+fit_inf$meta$warnings
+check_spider(fit_inf)
+```
+
+Because its score is `NA`, the `hp` model is never retained, so `hp` does not enter the screening pool and no two-predictor model containing it is grown. The search continues with the remaining predictors.
+
+```{r simulation, child = "simulation.Rmd"}
+```
+
+# Real Data Analysis (`College` from `ISLR2`)
+
+## Construct Train/Test Split
+In this section, we will construct a train/test split and run SPIDER to identify suitable models based on performance and predictors. First, using the `College` data set used previously in the semester from `ISLR2`, let's develop a reproducible train/test split for `Outstate`. For this project, we will use 80% for train and 20% for test.
+```{r train/test split}
+#Load the data set
+library(ISLR2)
+data("College", package = "ISLR2")
+
+#Set seed for reproducibility
+set.seed(6210)
+
+#Set up size of train/test
+total_number = nrow(College)
+train_number = floor(0.8 * total_number) #Must be at least 80% of nrow(College)
+train_sample = sample(seq_len(total_number), size = train_number, replace = F)
+
+#Define train/test
+train = College[train_sample, , drop = F]
+test = College[-train_sample, , drop = F]
+
+#Print
+cat(sprintf("Overall Total Rows: %d, Train Rows: %d, Test Rows: %d",
+            total_number, nrow(train), nrow(test)))
+```
+### Build Data
+Now with the test/train split set up, we must build and address any factors and missing values using a numeric design matrix. To protect against missing values or NAs in the data, the `train` and `test` objects include `drop = F` to make sure no values are lost or dropped during the computation. The only factor we need to consider for this data set is `Private` versus `Public`. This is handled by `spider` in the validation step.
+```{r numeric design matrix}
+#train model matrix for Outstate
+trainx = model.matrix(Outstate ~ ., data = train)
+#-1L removes the Private binary column and drop = F protects against missing or NA entries
+trainy = train$Outstate
+
+#test model matrix for Outstate
+testx = model.matrix(Outstate ~ ., data = test)
+testy = test$Outstate
+
+#Double check there is overlap
+if (!identical(colnames(trainx), colnames(testx))) {
+  stop("Training and test model matrices do not have matching columns.")
+}
+
+#Print
+cat("Numeric Design Matrix Dimensions:", nrow(trainx), "x", ncol(trainx))
+```
+## Run `spider`
+Next, let's run `spider` on the training data. This will be only on `trainx` and `trainy` to investigate retention before moving onto the the final Rashomon set. SPIDER will cover candidate predictors in a defined subset size by narrowing down the training data based on a minimum number of predictors who's AIC are at least a minimum calculated value.
+```{r run spider}
+train_output <- spider(trainy, trainx, p_max = 5, q = 0.5, m = 50, family = "gaussian", seed=6210)
+```
+## Examine results
+
+SPIDER evaluated `r nrow(extract_models(train_output))` models on the training set and retained `r sum(extract_models(train_output)$selected)` of them. The table below breaks these down by model dimension: the number of distinct candidates at each dimension, how many were evaluated after the `m` cap, how many were retained, the retention threshold, and the best model found.
+
+```{r dimensions-table}
+# One row per evaluated model: dimension, predictors, AIC, retained or not
+models <- extract_models(train_output)
+
+by_dim <- summary(train_output)$by_dimension
+knitr::kable(
+  by_dim[, c("dimension", "candidates", "evaluated", "retained",
+             "threshold", "best", "best_model")],
+  digits = 2, align = "cccccrl",
+  col.names = c("Dimension", "Distinct candidates", "Evaluated", "Retained",
+                "AIC threshold", "Best AIC", "Best model"),
+  caption = "Table 7.1. Models evaluated and retained by dimension (training set).")
+```
+
+## Rashomon set
+
+The final Rashomon set is every evaluated model whose training AIC is within a tolerance of the best AIC found at any dimension. We use a tolerance of 2 AIC units, the conventional threshold for models with substantial support; it was fixed before looking at the results.
+
+```{r rashomon-set}
+tolerance <- 2
+
+# All evaluated models with a finite AIC, across every dimension
+fin      <- models[is.finite(models$criterion), ]
+best_aic <- min(fin$criterion)
+
+rashomon <- fin[fin$criterion <= best_aic + tolerance, ]
+rashomon <- rashomon[order(rashomon$criterion), ]
+rashomon$model <- paste0("M", seq_len(nrow(rashomon)))
+rashomon$delta <- rashomon$criterion - best_aic
+n_rash <- nrow(rashomon)
+
+knitr::kable(
+  data.frame(Model = rashomon$model, Size = rashomon$dimension,
+             Predictors = rashomon$predictors,
+             `Training AIC` = rashomon$criterion, `Delta AIC` = rashomon$delta,
+             `Retained by SPIDER` = rashomon$selected, check.names = FALSE),
+  digits = 2, align = "cclrrc",
+  caption = sprintf("Table 7.2. Final Rashomon set: %d %s within %g AIC of the best.",
+                    n_rash, if (n_rash == 1) "model" else "models", tolerance))
+```
+
+Figure 7.1 shows how training AIC changes with model dimension. The left panel shows every evaluated model; the right panel zooms in on the region just above the best AIC, where the Rashomon set lies.
+
+```{r criterion-by-dimension, fig.width = 9, fig.height = 4.2, fig.cap = "Figure 7.1. Training AIC of every evaluated model by dimension (left), and the region near the best model (right). The dashed line marks the Rashomon cut-off, the best AIC plus the tolerance."}
+in_rash <- models$key %in% rashomon$key & is.finite(models$criterion)
+pt_col  <- ifelse(in_rash, "#257de0",
+                  ifelse(models$selected, "#666666", "#c8c8c8"))
+# Deterministic horizontal spread within each dimension
+xpos <- models$dimension + ave(models$dimension, models$dimension, FUN = function(v)
+  if (length(v) > 1) seq(-0.25, 0.25, length.out = length(v)) else 0)
+ord <- order(in_rash, models$selected)           # Rashomon models drawn on top
+
+op <- par(mfrow = c(1, 2), mar = c(4.5, 4.8, 3, 1), las = 1,
+          col.axis = "#666666", col.lab = "#666666", fg = "#666666")
+zoom <- max(10, 3 * tolerance)                    # width of the right-hand zoom
+for (panel in 1:2) {
+  keep <- if (panel == 1) is.finite(models$criterion) else
+    is.finite(models$criterion) & models$criterion <= best_aic + zoom
+  o <- ord[keep[ord]]
+  ylim <- if (panel == 1) range(models$criterion[keep]) else
+    c(best_aic - 0.05 * zoom, best_aic + zoom)
+  plot(xpos[o], models$criterion[o], pch = 16, cex = 0.9, col = pt_col[o],
+       xlim = c(0.5, max(models$dimension) + 0.5), ylim = ylim, xaxt = "n",
+       xlab = "Model dimension (number of predictors)", ylab = "Training AIC",
+       main = if (panel == 1) "All evaluated models" else
+         sprintf("Within %g AIC of the best", zoom))
+  axis(1, at = sort(unique(models$dimension)))
+  abline(h = best_aic + tolerance, lty = 2, col = "#191919")
+  if (panel == 1) {
+    legend("topright", bty = "n", pch = 16, cex = 0.8, text.col = "#191919",
+           col = c("#257de0", "#666666", "#c8c8c8"),
+           legend = c("Rashomon set", "retained", "not retained"))
+  }
+}
+par(op)
+```
+
+## Refit one model on full training set
+
+Each model in the Rashomon set is refitted by least squares on the complete training set, using the same numeric design-matrix columns SPIDER used. Because SPIDER's Gaussian `glm()` fits are ordinary least squares, each refit reproduces the training AIC that SPIDER recorded.
+
+```{r refit}
+# Refit one model (a set of column positions in trainx) on the full training set
+refit_model <- function(S) {
+  train_df <- data.frame(y = trainy, trainx[, S, drop = FALSE], check.names = FALSE)
+  lm(y ~ ., data = train_df)
+}
+refits <- lapply(rashomon$predictor_set, refit_model)
+names(refits) <- rashomon$model
+
+# Check: each refit's AIC matches the AIC SPIDER recorded for that model
+refit_aic <- vapply(refits, AIC, numeric(1))
+stopifnot(isTRUE(all.equal(unname(refit_aic), rashomon$criterion)))
+```
+
+`r if (n_rash == 1) "The refit reproduces SPIDER's training AIC exactly." else sprintf("All %d refits reproduce SPIDER's training AIC exactly.", n_rash)`
+
+## Use test set
+
+Each refitted model then predicts the held-out test set, which played no part in the search or in choosing the Rashomon set. For reference, an intercept-only model, which predicts the training mean for every school, gives a baseline test RMSE. To show how much test RMSE could vary by chance, each model's 95% interval comes from 2,000 bootstrap resamples of the test schools; the same resamples are used for every model, so their differences can be compared directly.
+
+```{r test-rmse}
+rmse <- function(obs, pred) sqrt(mean((obs - pred)^2))
+
+perf <- do.call(rbind, lapply(seq_len(n_rash), function(i) {
+  fit <- refits[[i]]
+  S   <- rashomon$predictor_set[[i]]
+  test_df <- data.frame(testx[, S, drop = FALSE], check.names = FALSE)
+  data.frame(
+    model      = rashomon$model[i],
+    size       = rashomon$dimension[i],
+    delta_aic  = rashomon$delta[i],
+    adj_r2     = summary(fit)$adj.r.squared,
+    train_rmse = rmse(trainy, fitted(fit)),
+    test_rmse  = rmse(testy, predict(fit, newdata = test_df)))
+}))
+null_rmse <- rmse(testy, mean(trainy))
+
+# Paired bootstrap over test schools: resample the same rows for every model,
+# giving a 95% interval for each model's test RMSE and for its difference from M1
+pred_test <- vapply(seq_len(n_rash), function(i) {
+  S <- rashomon$predictor_set[[i]]
+  predict(refits[[i]], newdata = data.frame(testx[, S, drop = FALSE], check.names = FALSE))
+}, numeric(length(testy)))
+pred_test <- matrix(pred_test, nrow = length(testy))     # keep a matrix when n_rash = 1
+set.seed(6210)
+boot <- replicate(2000, {
+  idx <- sample(length(testy), replace = TRUE)
+  sqrt(colMeans((testy[idx] - pred_test[idx, , drop = FALSE])^2))
+})
+boot <- matrix(boot, nrow = n_rash)                       # models x resamples
+perf$test_lo <- apply(boot, 1, quantile, 0.025)
+perf$test_hi <- apply(boot, 1, quantile, 0.975)
+diff_lo <- apply(boot - boot[rep(1, n_rash), , drop = FALSE], 1, quantile, 0.025)
+diff_hi <- apply(boot - boot[rep(1, n_rash), , drop = FALSE], 1, quantile, 0.975)
+differs_from_m1 <- (diff_lo > 0 | diff_hi < 0)[-1]       # excludes M1 itself
+
+knitr::kable(
+  data.frame(perf[, c("model", "size", "delta_aic", "adj_r2", "train_rmse", "test_rmse")],
+             ci = sprintf("%s to %s", format(round(perf$test_lo), big.mark = ","),
+                          format(round(perf$test_hi), big.mark = ","))),
+  digits = c(0, 0, 2, 4, 0, 0, 0), align = "ccrrrrc",
+  col.names = c("Model", "Size", "Delta AIC", "Adjusted R-squared",
+                "Train RMSE", "Test RMSE", "Test RMSE 95% interval"),
+  caption = sprintf("Table 7.3. Rashomon models refitted on the training set and scored on the test set (n = %d). Intercept-only test RMSE: %s.",
+                    length(testy), format(round(null_rmse), big.mark = ",")))
+```
+
+```{r test-performance, fig.width = 8, fig.height = 4.2, fig.cap = "Figure 7.2. Test RMSE of each Rashomon model with a 95% bootstrap interval, ordered by training AIC (best first). Grey points show each model's training RMSE; the dashed line marks M1's test RMSE."}
+op <- par(mar = c(4.5, 5, 4.5, 1), las = 1, col.axis = "#666666",
+          col.lab = "#666666", fg = "#666666")
+x <- seq_len(n_rash)
+ylim <- range(c(perf$test_lo, perf$test_hi, perf$train_rmse))
+ylim <- ylim + c(-1, 1) * 0.08 * diff(ylim)
+plot(x, perf$test_rmse, type = "n", xaxt = "n",
+     xlim = c(0.5, n_rash + 0.5), ylim = ylim, xlab = "Model (ordered by training AIC)",
+     ylab = "RMSE (out-of-state tuition, $)")
+title(main = "Test performance of the Rashomon set", line = 2.8)
+abline(h = perf$test_rmse[1], lty = 2, col = "#c8c8c8")    # M1's test RMSE
+segments(x, perf$test_lo, x, perf$test_hi, lwd = 2, col = "#257de0")
+points(x, perf$test_rmse, pch = 16, cex = 1.4, col = "#257de0")
+points(x, perf$train_rmse, pch = 16, cex = 1, col = "#9a9a9a")
+axis(1, at = x, labels = perf$model, las = if (n_rash > 8) 2 else 1,
+     cex.axis = if (n_rash > 8) 0.8 else 1)
+legend("top", inset = c(0, -0.13), xpd = TRUE, horiz = TRUE, bty = "n",
+       pch = 16, pt.cex = c(1.4, 1), cex = 0.85, col = c("#257de0", "#9a9a9a"),
+       legend = c("test RMSE (95% bootstrap interval)", "train RMSE"))
+par(op)
+```
+
+## Assess predictor-frequency
+
+To compare the compositions of the final models, the predictor-frequency table counts how many Rashomon models include each predictor. Predictors in every model form the stable core; those in only some models are where the near-equivalent models differ.
+
+```{r frequency-table}
+all_predictors <- colnames(trainx)
+
+# Inclusion matrix: one row per Rashomon model, one column per predictor
+inclusion <- t(vapply(rashomon$predictor_set, function(S)
+  as.integer(seq_along(all_predictors) %in% S), integer(length(all_predictors))))
+dimnames(inclusion) <- list(rashomon$model, all_predictors)
+
+counts <- colSums(inclusion)
+freq_table <- data.frame(
+  Predictor = all_predictors,
+  Models    = as.integer(counts),
+  Percent   = round(100 * counts / n_rash, 1),
+  Status    = ifelse(counts == n_rash, "In every model",
+                     ifelse(counts > 0, "In some models", "Never selected")))
+freq_table <- freq_table[order(-freq_table$Models, freq_table$Predictor), ]
+
+knitr::kable(freq_table, row.names = FALSE, align = "lccl",
+  caption = sprintf("Table 7.4. Predictor inclusion across the %d Rashomon %s.", n_rash,
+                    if (n_rash == 1) "model" else "models"))
+```
+
+Pairwise Jaccard distance measures how different two models' predictor sets are: 0 means identical, 1 means no predictor in common.
+
+```{r jaccard}
+jaccard_distance <- function(a, b) 1 - length(intersect(a, b)) / length(union(a, b))
+
+jac <- outer(seq_len(n_rash), seq_len(n_rash), Vectorize(function(i, j)
+  jaccard_distance(rashomon$predictor_set[[i]], rashomon$predictor_set[[j]])))
+dimnames(jac) <- list(rashomon$model, rashomon$model)
+mean_jaccard <- if (n_rash > 1) mean(jac[upper.tri(jac)]) else NA
+
+knitr::kable(jac, digits = 3, align = "c",
+  caption = "Table 7.5. Pairwise Jaccard distances between Rashomon models.")
+```
+
+## Interpretation
+
+```{r interpretation-numbers, include = FALSE}
+core      <- freq_table$Predictor[freq_table$Status == "In every model"]
+varying   <- freq_table$Predictor[freq_table$Status == "In some models"]
+rmse_lo   <- min(perf$test_rmse); rmse_hi <- max(perf$test_rmse)
+rmse_gap  <- rmse_hi - rmse_lo
+best_test <- perf$model[which.min(perf$test_rmse)]
+at_pmax   <- sum(rashomon$dimension == train_output$meta$p_max)
+fmt_d     <- function(x) format(round(x), big.mark = ",")
+```
+
+**What the results establish.** `r if (n_rash == 1) sprintf("Of the %d models evaluated on the training set, none came within %g AIC of the best model (%s).", nrow(fin), tolerance, rashomon$predictors[1]) else sprintf("Of the %d models evaluated on the training set, %d came within %g AIC of the best.", nrow(fin), n_rash, tolerance)` `r if (n_rash > 1) sprintf("The Rashomon set therefore contains several models with essentially equal support, so the lowest-AIC model (%s) is not uniquely best by this criterion.", rashomon$predictors[1]) else "On this split, then, there is no evidence of near-equivalent alternatives under AIC."` `r if (n_rash > 1 && length(core)) sprintf("Every Rashomon model includes %s, which form a stable core.", paste(core, collapse = ", ")) else if (n_rash > 1) "No predictor appears in every Rashomon model." else ""` `r if (length(varying)) sprintf("The models differ in %s, with a mean pairwise Jaccard distance of %.2f.", paste(varying, collapse = ", "), mean_jaccard) else ""`
+
+`r if (n_rash == 1) sprintf("On the held-out test set, this model's RMSE is $%s (95%% interval $%s to $%s), against $%s for the intercept-only model.", fmt_d(rmse_lo), fmt_d(perf$test_lo[1]), fmt_d(perf$test_hi[1]), fmt_d(null_rmse)) else sprintf("On the held-out test set, test RMSE ranges from $%s to $%s across the Rashomon set, against $%s for the intercept-only model. %s", fmt_d(rmse_lo), fmt_d(rmse_hi), fmt_d(null_rmse), if (!any(differs_from_m1)) sprintf("No model's test RMSE differs from M1's beyond chance (every paired 95%% interval for the difference includes zero), so the models predict new schools equally well as far as this test set can tell.") else sprintf("%d of the %d other models differ from M1 in test RMSE beyond chance (their paired 95%% interval for the difference excludes zero), so near-equal training AIC did not guarantee near-equal test accuracy here.", sum(differs_from_m1), n_rash - 1))`
+
+**What the results do not establish.**
+
+- **That these are all the near-equivalent models.** SPIDER is a heuristic search: predictors dropped at screening are never revisited, and at dimensions with more than `m` candidates only a sample is evaluated. Models outside the search may fit as well.
+- **That the ranking of models by test RMSE is real.** `r if (n_rash > 1) sprintf("The test set has %d schools, so each RMSE has a 95%% interval roughly $%s wide (Table 7.3). %s", length(testy), fmt_d(mean(perf$test_hi - perf$test_lo)), if (!any(differs_from_m1)) "With every model's interval overlapping M1's and no paired difference excluding zero, ordering the models by test RMSE would over-read noise." else "Even where a difference from M1 excludes zero, it comes from one split; a different split could reorder the models.") else sprintf("With only one model in the Rashomon set there is nothing to rank, and its test RMSE comes from a single split of %d schools.", length(testy))`
+- **That the result holds beyond this split and these settings.** The train/test split, the seed, `q`, `m`, `p_max` and the tolerance of `r tolerance` all affect which models appear. A different split could produce a different Rashomon set.
+- **Anything causal.** A predictor in every model is consistently useful for prediction on this data, not a cause of tuition. A predictor that is interchangeable with another is likely correlated with it, not unimportant.
+`r if (at_pmax > 0) sprintf("- **That larger models would not do better.** %s the maximum of %d predictors allowed by p_max, so the search may have been cut off there: models with more predictors were never evaluated, and some might fit better.", if (n_rash == 1) "The Rashomon model uses" else if (at_pmax == n_rash) "Every Rashomon model uses" else sprintf("%d of the %d Rashomon models use", at_pmax, n_rash), train_output$meta$p_max) else ""`
+
+# Spider Variant
+
+This package contains no variant, as the proposed variant was non-functional at the time of submission.
+
+# Bug Reporting
+
+When the algorithm was initially tested on the `College` data, the function would not run. It reached a `stop` in the data validation stage, printing the message:
+
+```{r error message, echo=FALSE, error = TRUE}
+X <- College[, names(College) != "Outstate"]
+
+if (is.data.frame(X)) {
+  is_num <- vapply(X, is.numeric, logical(1))
+  if (!all(is_num)) {
+    stop("All columns of `X` must be numeric. Non-numeric: ",
+         paste(names(X)[!is_num], collapse = ", "), call. = FALSE)
+  }
+  }
+```
+
+The underlying cause was the fact that we did not account for non-numeric variables when handling the data validation. Any time a dataset, particularly a dataframe with a non-numeric column, was passed to the function, it encountered this `stop` and gave the message. This prompted us to add a step to first classify all predictors contained in `X` and to encode any non-numeric variables. These were stored in `$meta$encodings` for access by the user. A message was also printed, stating the predictors which were encoded, the number of levels, and the reference:
+
+```{r encoding message, echo=FALSE, message=TRUE}
+y <- College$Outstate
+X <- College[, names(College) != "Outstate"]
+
+test <- spider(y, X, p_max = 5)
+```
+
+## `devtools::check()`
+
+Resulted in one warning about license specification and one note about non-standard files (AI_USAGE, DESIGN).
+
+# Limitations
+
+1. One limitation of this algorithm is its handling of categorical variables in the data. It works very well for datasets that are entirely numeric. However, categorical variables, specifically variables that are not binary (Yes/No, True/False), have lots of categories, or are ordered categories (such as low/medium/high), are not handled well by the utilized one-hot encoding. These variables are flagged as being encoded and should be interpreted cautiously. Due to this limitation, the user has the option to exclude these variables with the `arg` argument. 
+2. A second limitation is that it operates off of a single criterion for assessing models (AIC). While that criterion can be changed to a different metric, the algorithm still only examines a single criterion, so it cannot assess across multiple criteria simultaneously to compare retained models.
+3. A third limitation comes from the design of the algorithm itself, particularly the screening stage. By only retaining a subset of predictors to be included in dimensions 2 - `p_max`, it is highly biased towards those predictors. This runs the risk of overfitting, as is seen by the improved performance (based on AIC) of models as the dimensions increase and more predictors are included.
+4. `Spider` is a heuristic, so it only provides the best of the models it tested, not the BEST overall models. It does not, and cannot, test every model and combination of predictors, and is not designed to do so. 
+
+# Division of Labor
+
+Work on this project was divided between **Sam Norton** and **Madison Ogle**. Both contributed equally to the final project.
+
+**Sam Norton** primarily handled the base algorithm construction, testing and simulation, while **Madison Ogle** conducted the real-world data analysis and variant algorithm construction.
+
+AI was used by both parties and is outlined in the `AI_USAGE.md`.
