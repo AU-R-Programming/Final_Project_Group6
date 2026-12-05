@@ -28,4 +28,4 @@ X <- data[, c("predictor_1", "predictor_2", "predictor_3", "predictor_4", "predi
 spider(y, X, p_max = 3, q = 0.6)
 ```
 ## Spider Variant
-
+The Spider variant utilized is the Rank-weighted SPIDER. This ranks each candidate model according to a weight calculated for each model with respect to the variable gamma. As gamma increases or decreases, the variety of models and predictors in the Rashomon set also changes. This variant also leads to raw-AIC softmaxes collapsing due to overlapping predictors within the Rashomon set.
