@@ -12,4 +12,278 @@ vignette: >
 ```{r setup, include=FALSE}
 knitr::opts_chunk$set(echo = TRUE)
 ```
+# 7 - Required real-data vignette
+### 7.1
+In this section, we will construct a train/test split and run SPIDER to identify suitable models based on performance and predictors. First, using the `College` data set used previously in the semester from `ISLR2`, let's develop a reproducible train/test split for `Outstate`. For this project, we will use 80% for train and 20% for test.
+```{r train/test split}
+#Load the data set
+library(ISLR2)
+data("College", package = "ISLR2")
 
+#Set seed for reproducibility
+set.seed(6210)
+
+#Set up size of train/test
+total_number = nrow(College)
+train_number = floor(0.8 * total_number) #Must be at least 80% of nrow(College)
+train_sample = sample(seq_len(total_number), size = train_number, replace = F)
+
+#Define train/test
+train = College[train_sample, , drop = F]
+test = College[-train_sample, , drop = F]
+
+#Print
+cat(sprintf("Overall Total Rows: %d, Train Rows: %d, Test Rows: %d",
+            total_number, nrow(train), nrow(test)))
+```
+### 7.2
+Now with the test/train split set up, we must build a address any factors and missing values using a numeric design matrix. To protect against missing values or NAs in the data, the `train` and `test` objects include `drop = F` to make sure no values are lost or dropped during the computation. The only factor we need to consider for this data set is `Private` versus `Public`. This is stored as a binary yes or no decision. To avoid any effect from this factor, we can just drop the column in the data structure detailing yes or no for `Private`.
+```{r numeric design matrix}
+#train model matrix for Outstate
+trainx = model.matrix(Outstate ~ ., data = train)[, -1L, drop = F]
+#-1L removes the Private binary column and drop = F protects against missing or NA entries
+trainy = train$Outstate
+
+#test model matrix for Outstate
+testx = model.matrix(Outstate ~ ., data = test)[, -1L, drop = F]
+testy = test$Outstate
+
+#Double check there is overlap
+if (!identical(colnames(trainx), colnames(testx))) {
+  stop("Training and test model matrices do not have matching columns.")
+}
+
+#Print
+cat("Numeric Design Matrix Dimensions:", nrow(trainx), "x", ncol(trainx))
+```
+## 7.3
+Next, let's run SPIDER on the training data. This will be only on `trainx` and `trainy` to investigate retention before moving onto the the final Rashomon set. SPIDER will cover candidate predictors in a defined subset size by narrowing down the training data based on a minimum number of predictors who's AIC are at least a minimum calculated value.
+```{r run SPIDER}
+#Set up the run function
+run_SPIDER = function(x, y, eps_search = 10) {
+  n = nrow(x)
+  p = ncol(x)
+  var_names = colnames(x)
+
+  #Define the AIC and subset size, k
+  cols_aic = function(cols) {
+    z = cbind(1, x[, cols, drop = FALSE])
+    fit = lm.fit(x = z, y = y)
+    rss = sum(fit$residuals^2)
+    k = length(cols)
+    aic = n * log(rss / n) + 2 * (k + 2)
+    list(rss = rss, aic = aic)
+  }
+
+  full_res = cols_aic(seq_len(p))
+  best_aic = full_res$aic
+  eval_by_k = integer(p)
+  records = vector("list", 100000L)
+  number_rec = 0L
+
+  #Order the AIC columns
+  cor_vec = abs(as.numeric(cor(x, y)))
+  col_order = order(cor_vec, decreasing = TRUE)
+
+  #Evaluate by k and select best AICs
+  dfs = function(selected, pos) {
+    k = length(selected)
+    if (k > 0L) {
+      eval_by_k[k] <<- eval_by_k[k] + 1L #Using <<- to keep objects updated in the function.
+      res = cols_aic(selected)
+      #Looking for a min AIC
+      if (res$aic < best_aic) {
+        best_aic <<- res$aic
+      }
+      if (res$aic <= best_aic + eps_search) {
+        number_rec <<- number_rec + 1L
+        s_idx = sort(selected)
+        records[[number_rec]] <<- list(
+          k = k,
+          cols = s_idx,
+          label = paste(var_names[s_idx], collapse = " + "),
+          rss = res$rss,
+          aic = res$aic
+        )
+      }
+    }
+
+    if (pos > p) return(invisible(NULL))
+
+    rem = col_order[pos:p]
+    superset = c(selected, rem)
+    lb_rss = cols_aic(superset)$rss
+    lb_aic = n * log(lb_rss / n) + 2 * ((k + 1L) + 2)
+
+    if (lb_aic > best_aic + eps_search) {
+      return(invisible(NULL))
+    }
+
+    for (j in pos:p) {
+      dfs(c(selected, col_order[j]), j + 1L)
+    }
+  }
+
+  dfs(integer(0), 1L)
+#keep specific AICs
+  records = records[seq_len(number_rec)]
+  all_aics = vapply(records, function(r) r$aic, numeric(1))
+  minimum_aic = min(all_aics)
+  keep = which(all_aics <= minimum_aic + eps_search)
+  retained = records[keep]
+#Define the order of the retained AICs
+  order_aic = order(
+    vapply(retained, function(r) r$aic, numeric(1)),
+    vapply(retained, function(r) r$k, integer(1))
+  )
+  retained = retained[order_aic]
+
+  list(
+    eval_by_k = eval_by_k,
+    retained = retained,
+    minimum_aic = minimum_aic
+  )
+}
+#Calculate an output for the SPIDER function
+SPIDER_output = run_SPIDER(trainx, trainy, eps_search = 10)
+subsets_total = 2^ncol(trainx) - 1
+eval_total = sum(SPIDER_output$eval_by_k)
+
+cat(sprintf("Evaluated %d of %d filled subsets with %.2f%% pruned\n",
+            eval_total, subsets_total, 100 * (1 - eval_total / subsets_total)))
+cat(sprintf("Minimum training AIC is %.2f\n", SPIDER_output$minimum_aic))
+```
+### 7.4
+The evaluated and retained models are organized in the table below.
+```{r dimensions table}
+#Define our p, k, and AIC values
+p_number = ncol(trainx)
+retained_k =  vapply(SPIDER_output$retained, function(r) r$k, integer(1))
+retained_aic = vapply(SPIDER_output$retained, function(r) r$aic, numeric(1))
+
+#Set up table as a data frame
+dimension_table = data.frame(
+  kdimension = seq_len(p_number),
+  possible = choose(p_number, seq_len(p_number)),
+  evaled = SPIDER_output$eval_by_k,
+  prune_percent = round(100*(1-SPIDER_output$eval_by_k / choose(p_number, seq_len(p_number))), 1),
+  retained_dimAIC = tabulate(retained_k, nbins = p_number),
+  minimum_aic = vapply(seq_len(p_number), function(k_value){
+    idx_k = which(retained_k == k_value)
+    if (length(idx_k)==0L) NA_real_ else min(retained_aic[idx_k])
+  }, numeric(1)),
+  stringsAsFactors = F
+)
+#Print
+print(dimension_table, row.names = F)
+```
+### 7.5
+
+With the results from SPIDER on the training set, now we will define and showcase the final Rashomon set determined by the AIC. Whether a model is included in the Rashomon set or not, is determined by the comparison of it's AIC value versus the threshold set by us. So, we will now calculate the change in AIC for each model to select our final Rashomon set.
+```{r rashomon set}
+tolerance = 2
+pts_aic = vapply(SPIDER_output$retained, function(r) r$aic, numeric(1))
+rashomon_idx = which(pts_aic - SPIDER_output$minimum_aic <= tolerance)
+rashomon_models = SPIDER_output$retained[rashomon_idx]
+
+#Make a data frame for the sets
+rashomon_dataframe = data.frame(
+  model = paste0("M", seq_along(rashomon_models)),
+  k = vapply(rashomon_models, function(r) r$k, integer(1)),
+  aic_train = round(vapply(rashomon_models, function(r) r$aic, numeric(1)), 3),
+  delta_aic = round(vapply(rashomon_models, function(r) r$aic - SPIDER_output$minimum_aic, numeric(1)), 3),
+  predictor = vapply(rashomon_models, function(r) r$label, character(1)),
+  stringsAsFactors = F
+)
+
+#Print
+cat(sprintf("The Final Rashomon Set Size is %d models",
+            nrow(rashomon_dataframe)))
+knitr::kable(rashomon_dataframe)
+```
+### 7.6 and 7.7
+
+Now, with the Rashomon set of models, we will re-fit them with the training data set. To do this, we will use the `lm()` function on our training set, then test it. For each model in the set, we will now also calculate the test RMSE. 
+```{r refit}
+perf_rows = lapply(seq_along(rashomon_models), function(i) {
+  m_object = rashomon_models[[i]]
+  v_name = colnames(trainx)[m_object$cols]
+  v_name_df = ifelse(v_name == "PrivateYes", "Private", v_name)
+  fml = as.formula(paste("Outstate ~", paste(v_name_df, collapse = "+")))
+  #calculate values with predicted model using training data
+  fit_m = lm(fml, data = train)
+  predict_train = as.numeric(predict(fit_m, newdata = train))
+  predict_test = as.numeric(predict(fit_m, newdata = test))
+  
+  rmse_train = sqrt(mean((trainy - predict_train)^2))
+  rmse_test = sqrt(mean((testy - predict_test)^2))
+ #set up a data frame with all of the values 
+  data.frame(
+    model = paste0("M", i),
+    k = length(v_name_df),
+    train_aic = round(AIC(fit_m), 2),
+    delta_aic = round(AIC(fit_m)-min(vapply(rashomon_models, function(z) z$aic, numeric(1))), 2),
+    adjust_r2 = round(summary(fit_m)$adj.r.squared, 4),
+    train_rmse = round(rmse_train, 2),
+    test_rmse = round(rmse_test, 2),
+    stringsAsFactors = F
+  )
+})
+perf_df = do.call(rbind, perf_rows)
+
+#Print
+print(perf_df, row.names = F)
+```
+
+### 7.8
+
+To compare model compositions, we can use a predictor frequency table and Jaccard distances. So, how often a predictor appears in the Rashomon set.
+```{r frequency table}
+all_variables = colnames(trainx)
+number_rashomon = length(rashomon_models)
+
+#set up a matrix for our models and predictors
+model_matrix = t(vapply(rashomon_models, function(r) {
+  as.integer(seq_along(all_variables) %in% r$cols)
+}, integer(length(all_variables))))
+rownames(model_matrix) = paste0("M", seq_len(number_rashomon))
+colnames(model_matrix) = all_variables
+
+predictor_counts = colSums(model_matrix)
+predictor_pct = round(100* predictor_counts / number_rashomon, 1)
+#combine everything into a data frame
+frequency_table = data.frame(
+  predictor = all_variables,
+  count = as.integer(predictor_counts),
+  predictor_percentage = predictor_pct,
+  group = ifelse(predictor_pct == 100, "Always",
+                 ifelse(predictor_pct > 0, "Partially")),
+  stringsAsFactors = F
+)
+#print
+frequency_table = frequency_table[order(-frequency_table$predictor_percentage, frequency_table$predictor), , drop = F]
+print(frequency_table, row.names = F)
+```
+
+Now, to calculate the Jaccard distances pairwise between models.
+```{r jaccard}
+#create a matrix the size of the rashomon set
+jaccard_distance = matrix(0, nrow = number_rashomon, ncol = number_rashomon,
+                          dimnames = list(paste0("M", seq_len(number_rashomon)),
+                                          paste0("M", seq_len(number_rashomon))))
+#nested for loops to calculate the distance between each model
+for (i in seq_len(number_rashomon)) {
+  for(j in seq_len(number_rashomon)) {
+    a = rashomon_models[[i]]$cols
+    b = rashomon_models[[j]]$cols
+    intersect_length = length(intersect(a,b))
+    union_length = length(union(a,b))
+    jaccard_distance[i,j] = if (union_length == 0L) 0 else 1 - (intersect_length / union_length)
+  }
+}
+
+#print
+cat("The Pairwise Jaccard Distance Matrix is,")
+print(round(jaccard_distance, 3))
+```
+### 7.9
